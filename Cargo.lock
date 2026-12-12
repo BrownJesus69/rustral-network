@@ -1711,14 +1711,19 @@ name = "rustral-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "candle-core",
+ "candle-nn",
  "clap",
  "ctrlc",
+ "rand",
  "rustral-data",
  "rustral-model",
+ "rustral-serve",
  "rustral-tokenizer",
  "rustral-train",
  "serde_json",
  "tempfile",
+ "tokio",
  "tracing",
  "tracing-subscriber",
 ]

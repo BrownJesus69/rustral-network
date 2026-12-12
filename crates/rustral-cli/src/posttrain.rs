@@ -13,7 +13,8 @@ use rustral_train::{
 };
 use tracing::info;
 
-use crate::{build_train_config, install_cancel_handler, load_tokenizer, TrainArgs};
+use crate::train::{build_train_config, TrainArgs};
+use crate::{install_cancel_handler, load_tokenizer};
 
 /// Arguments for `rustral train dpo`.
 #[derive(Debug, Args)]

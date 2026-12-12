@@ -9,6 +9,7 @@
 
 pub mod attention;
 pub mod config;
+pub mod convert;
 pub mod error;
 pub mod generate;
 pub mod hidden;
@@ -21,6 +22,11 @@ pub mod rope;
 
 pub use attention::{repeat_kv, Attention, KvCache};
 pub use config::{default_intermediate_size, RopeScaling, RustralConfig};
+pub use convert::{
+    convert_hf_to_safetensors, convert_pth_to_safetensors, convert_safetensors, load_hf_state_dict,
+    load_pth_state_dict, load_safetensors_state_dict, normalize_state_dict,
+    save_safetensors_atomic, ConvertOptions, ConvertReport,
+};
 pub use error::{ModelError, Result};
 pub use generate::{generate, GenerationConfig};
 pub use hidden::HiddenOutput;
