@@ -1,10 +1,11 @@
 //! Grouped-Query Attention (GQA) with QK RMSNorm, RoPE, and KV caching.
 
-use candle_core::{DType, Device, Module, Tensor, D};
-use candle_nn::{linear_no_bias, ops::softmax, Linear, VarBuilder};
+use candle_core::{DType, Device, Tensor, D};
+use candle_nn::{ops::softmax, VarBuilder};
 
 use crate::config::RustralConfig;
 use crate::error::{ModelError, Result};
+use crate::lora::LoraLinear;
 use crate::norm::RmsNorm;
 use crate::rope::apply_rotary_pos_emb;
 
@@ -71,10 +72,10 @@ pub fn repeat_kv(x: &Tensor, n_rep: usize) -> Result<Tensor> {
 /// Grouped-query self-attention layer with per-head QK RMSNorm applied before RoPE.
 #[derive(Debug, Clone)]
 pub struct Attention {
-    q_proj: Linear,
-    k_proj: Linear,
-    v_proj: Linear,
-    o_proj: Linear,
+    q_proj: LoraLinear,
+    k_proj: LoraLinear,
+    v_proj: LoraLinear,
+    o_proj: LoraLinear,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
     n_heads: usize,
@@ -91,10 +92,14 @@ impl Attention {
         let head_dim = config.head_dim;
         let n_rep = n_heads / n_kv_heads;
 
-        let q_proj = linear_no_bias(config.hidden_size, n_heads * head_dim, vb.pp("q_proj"))?;
-        let k_proj = linear_no_bias(config.hidden_size, n_kv_heads * head_dim, vb.pp("k_proj"))?;
-        let v_proj = linear_no_bias(config.hidden_size, n_kv_heads * head_dim, vb.pp("v_proj"))?;
-        let o_proj = linear_no_bias(n_heads * head_dim, config.hidden_size, vb.pp("o_proj"))?;
+        let q_proj =
+            LoraLinear::load_no_bias(config.hidden_size, n_heads * head_dim, vb.pp("q_proj"))?;
+        let k_proj =
+            LoraLinear::load_no_bias(config.hidden_size, n_kv_heads * head_dim, vb.pp("k_proj"))?;
+        let v_proj =
+            LoraLinear::load_no_bias(config.hidden_size, n_kv_heads * head_dim, vb.pp("v_proj"))?;
+        let o_proj =
+            LoraLinear::load_no_bias(n_heads * head_dim, config.hidden_size, vb.pp("o_proj"))?;
         let q_norm = RmsNorm::load(head_dim, config.rms_norm_eps, vb.pp("q_norm"))?;
         let k_norm = RmsNorm::load(head_dim, config.rms_norm_eps, vb.pp("k_norm"))?;
 
@@ -110,6 +115,30 @@ impl Attention {
             n_rep,
             head_dim,
         })
+    }
+
+    pub(crate) fn visit_linears(
+        &self,
+        prefix: &str,
+        f: &mut impl FnMut(String, &LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        f(format!("{prefix}.q_proj"), &self.q_proj)?;
+        f(format!("{prefix}.k_proj"), &self.k_proj)?;
+        f(format!("{prefix}.v_proj"), &self.v_proj)?;
+        f(format!("{prefix}.o_proj"), &self.o_proj)?;
+        Ok(())
+    }
+
+    pub(crate) fn visit_linears_mut(
+        &mut self,
+        prefix: &str,
+        f: &mut impl FnMut(String, &mut LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        f(format!("{prefix}.q_proj"), &mut self.q_proj)?;
+        f(format!("{prefix}.k_proj"), &mut self.k_proj)?;
+        f(format!("{prefix}.v_proj"), &mut self.v_proj)?;
+        f(format!("{prefix}.o_proj"), &mut self.o_proj)?;
+        Ok(())
     }
 
     /// Runs causal grouped-query self-attention, optionally updating `layer_cache`.
@@ -201,7 +230,7 @@ impl Attention {
             self.n_heads * self.head_dim,
         ))?;
 
-        Ok(self.o_proj.forward(&output)?)
+        self.o_proj.forward(&output)
     }
 }
 

@@ -1,11 +1,14 @@
 //! Top-level MiniMind / Rustral causal language model.
 
+use std::collections::HashMap;
+
 use candle_core::{DType, Device, Module, Tensor};
 use candle_nn::{embedding, linear_no_bias, Embedding, Linear, VarBuilder};
 
 use crate::attention::{Attention, KvCache};
 use crate::config::RustralConfig;
 use crate::error::{ModelError, Result};
+use crate::lora::{LoraConfig, LoraLinear};
 use crate::mlp::Mlp;
 use crate::norm::RmsNorm;
 use crate::rope::precompute_freqs_cis;
@@ -165,6 +168,42 @@ impl RustralModel {
     /// `[max_position_embeddings, head_dim]`.
     pub fn rope_tables(&self) -> (&Tensor, &Tensor) {
         (&self.freqs_cos, &self.freqs_sin)
+    }
+
+    /// Attaches LoRA adapters to every square (`in_features == out_features`) attention/MLP linear
+    /// layer, registering weights under `<module>.lora.{A,B}.weight` in `lora_vb`.
+    pub fn apply_lora(&mut self, config: &LoraConfig, lora_vb: VarBuilder) -> Result<usize> {
+        crate::lora::apply_lora_vb(self, config, lora_vb)
+    }
+
+    /// Collects all attached LoRA weights on CPU (`<module>.lora.{A.weight,B.weight,scaling}`).
+    pub fn lora_tensors(&self, weight_dtype: Option<DType>) -> Result<HashMap<String, Tensor>> {
+        crate::lora::collect_lora_tensors(self, weight_dtype)
+    }
+
+    pub(crate) fn visit_linears(
+        &self,
+        f: &mut impl FnMut(String, &LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        for (i, l) in self.layers.iter().enumerate() {
+            l.self_attn
+                .visit_linears(&format!("model.layers.{i}.self_attn"), f)?;
+            l.mlp.visit_linears(&format!("model.layers.{i}.mlp"), f)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_linears_mut(
+        &mut self,
+        f: &mut impl FnMut(String, &mut LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        for (i, l) in self.layers.iter_mut().enumerate() {
+            l.self_attn
+                .visit_linears_mut(&format!("model.layers.{i}.self_attn"), f)?;
+            l.mlp
+                .visit_linears_mut(&format!("model.layers.{i}.mlp"), f)?;
+        }
+        Ok(())
     }
 
     /// Runs a full causal LM forward pass, computing logits for all sequence positions.

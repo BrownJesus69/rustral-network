@@ -1,29 +1,31 @@
 //! Dense SwiGLU feed-forward and sorted-dispatch Mixture-of-Experts (MoE) layers.
 
-use candle_core::{DType, Module, Tensor, D};
+use candle_core::{DType, Tensor, D};
 use candle_nn::{
-    linear_no_bias,
     ops::{silu, softmax},
     Linear, VarBuilder,
 };
 
 use crate::config::RustralConfig;
 use crate::error::{ModelError, Result};
+use crate::lora::LoraLinear;
 
 /// SwiGLU feed-forward network: `down_proj(silu(gate_proj(x)) * up_proj(x))`.
 #[derive(Debug, Clone)]
 pub struct FeedForward {
-    gate_proj: Linear,
-    up_proj: Linear,
-    down_proj: Linear,
+    gate_proj: LoraLinear,
+    up_proj: LoraLinear,
+    down_proj: LoraLinear,
 }
 
 impl FeedForward {
     /// Loads a SwiGLU MLP with weights `gate_proj`, `up_proj`, and `down_proj` (no bias).
     pub fn load(hidden_size: usize, intermediate_size: usize, vb: VarBuilder) -> Result<Self> {
-        let gate_proj = linear_no_bias(hidden_size, intermediate_size, vb.pp("gate_proj"))?;
-        let up_proj = linear_no_bias(hidden_size, intermediate_size, vb.pp("up_proj"))?;
-        let down_proj = linear_no_bias(intermediate_size, hidden_size, vb.pp("down_proj"))?;
+        let gate_proj =
+            LoraLinear::load_no_bias(hidden_size, intermediate_size, vb.pp("gate_proj"))?;
+        let up_proj = LoraLinear::load_no_bias(hidden_size, intermediate_size, vb.pp("up_proj"))?;
+        let down_proj =
+            LoraLinear::load_no_bias(intermediate_size, hidden_size, vb.pp("down_proj"))?;
         Ok(Self {
             gate_proj,
             up_proj,
@@ -31,11 +33,33 @@ impl FeedForward {
         })
     }
 
+    pub(crate) fn visit_linears(
+        &self,
+        prefix: &str,
+        f: &mut impl FnMut(String, &LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        f(format!("{prefix}.gate_proj"), &self.gate_proj)?;
+        f(format!("{prefix}.up_proj"), &self.up_proj)?;
+        f(format!("{prefix}.down_proj"), &self.down_proj)?;
+        Ok(())
+    }
+
+    pub(crate) fn visit_linears_mut(
+        &mut self,
+        prefix: &str,
+        f: &mut impl FnMut(String, &mut LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        f(format!("{prefix}.gate_proj"), &mut self.gate_proj)?;
+        f(format!("{prefix}.up_proj"), &mut self.up_proj)?;
+        f(format!("{prefix}.down_proj"), &mut self.down_proj)?;
+        Ok(())
+    }
+
     /// Applies the SwiGLU transformation to `x`.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let gate = silu(&self.gate_proj.forward(x)?)?;
         let up = self.up_proj.forward(x)?;
-        Ok(self.down_proj.forward(&(gate * up)?)?)
+        self.down_proj.forward(&(gate * up)?)
     }
 }
 
@@ -59,7 +83,7 @@ impl FeedForward {
 /// while gradients flow cleanly back into `gate.weight`.
 #[derive(Debug, Clone)]
 pub struct MoeFeedForward {
-    gate: Linear,
+    gate: LoraLinear,
     experts: Vec<FeedForward>,
     num_experts: usize,
     num_experts_per_tok: usize,
@@ -70,7 +94,7 @@ pub struct MoeFeedForward {
 impl MoeFeedForward {
     /// Loads an MoE layer with router `gate` and experts `experts.0..num_experts`.
     pub fn load(config: &RustralConfig, vb: VarBuilder) -> Result<Self> {
-        let gate = linear_no_bias(config.hidden_size, config.num_experts, vb.pp("gate"))?;
+        let gate = LoraLinear::load_no_bias(config.hidden_size, config.num_experts, vb.pp("gate"))?;
         let mut experts = Vec::with_capacity(config.num_experts);
         let experts_vb = vb.pp("experts");
         for i in 0..config.num_experts {
@@ -92,7 +116,31 @@ impl MoeFeedForward {
 
     /// Returns a reference to the router linear projection.
     pub fn gate(&self) -> &Linear {
-        &self.gate
+        self.gate.base()
+    }
+
+    pub(crate) fn visit_linears(
+        &self,
+        prefix: &str,
+        f: &mut impl FnMut(String, &LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        f(format!("{prefix}.gate"), &self.gate)?;
+        for (i, expert) in self.experts.iter().enumerate() {
+            expert.visit_linears(&format!("{prefix}.experts.{i}"), f)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn visit_linears_mut(
+        &mut self,
+        prefix: &str,
+        f: &mut impl FnMut(String, &mut LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        f(format!("{prefix}.gate"), &mut self.gate)?;
+        for (i, expert) in self.experts.iter_mut().enumerate() {
+            expert.visit_linears_mut(&format!("{prefix}.experts.{i}"), f)?;
+        }
+        Ok(())
     }
 
     /// Returns a slice of the routed expert feed-forward networks.
@@ -227,6 +275,28 @@ impl Mlp {
         match self {
             Self::Dense(ff) => Ok((ff.forward(x)?, Tensor::zeros((), DType::F32, x.device())?)),
             Self::Moe(moe) => moe.forward(x, train),
+        }
+    }
+
+    pub(crate) fn visit_linears(
+        &self,
+        prefix: &str,
+        f: &mut impl FnMut(String, &LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Dense(ff) => ff.visit_linears(prefix, f),
+            Self::Moe(moe) => moe.visit_linears(prefix, f),
+        }
+    }
+
+    pub(crate) fn visit_linears_mut(
+        &mut self,
+        prefix: &str,
+        f: &mut impl FnMut(String, &mut LoraLinear) -> Result<()>,
+    ) -> Result<()> {
+        match self {
+            Self::Dense(ff) => ff.visit_linears_mut(prefix, f),
+            Self::Moe(moe) => moe.visit_linears_mut(prefix, f),
         }
     }
 }
