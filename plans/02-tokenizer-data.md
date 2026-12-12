@@ -1,0 +1,32 @@
+# Plan 02 - rustral-tokenizer + rustral-data (tokenizer, chat template, datasets, safe SFT labels)
+
+**Working directory:** the git worktree you were started in (repo root has `Cargo.toml`, `AGENTS.md`, `fixtures/`). Read `AGENTS.md` first.
+**Reference (read-only, outside repo):** `D:\Coding\_refs\minimind\dataset\lm_dataset.py`, `D:\Coding\_refs\minimind\trainer\train_tokenizer.py`, `D:\Coding\_refs\minimind\model\tokenizer_config.json` (contains the Jinja `chat_template`). Re-implement in Rust, do not copy Python.
+
+## Goal
+A tokenizer crate that loads the original `tokenizer.json`, renders the original chat template byte-for-byte, and can train a new byte-level BPE; plus a data crate with pretrain/SFT datasets whose SFT labelling never silently produces empty-supervision samples (upstream bug #887).
+
+## Scope
+Only: `crates/rustral-tokenizer/**` and `crates/rustral-data/**` (Cargo.toml, src, tests). Do NOT edit root `Cargo.toml`, other crates, `plans/`, `fixtures/`, `AGENTS.md`. Put dependency versions directly in the crate Cargo.toml. `rustral-data` may depend on `rustral-tokenizer` via `path = "../rustral-tokenizer"`.
+Dependency notes: `tokenizers` (HF) must build on Windows without a C compiler if possible (try `default-features = false` plus the pure-Rust regex feature; if `onig` is the only option that works, use it and note why in a comment). Chat template: try `minijinja` (+ `minijinja-contrib` with `pycompat` for `.startswith/.split/.rstrip/.lstrip/.strip`, and a `tojson` filter that matches Python `json.dumps` default separators `", "` and `": "` with `ensure_ascii=False`). If you cannot make minijinja reproduce the fixtures exactly, implement a hand-written renderer instead; the requirement is exact output, not the mechanism. `rand = "0.9"`, `serde`, `serde_json`, `thiserror`, `rayon` allowed.
+
+## rustral-tokenizer
+- `RustralTokenizer::from_file(tokenizer.json)` and `::from_dir(dir)` (reads `tokenizer_config.json` for bos/eos/pad tokens and `chat_template`). `encode(&str, add_special_tokens: bool) -> Result<Vec<u32>>`, `decode(&[u32], skip_special: bool)`, `bos_id/eos_id/pad_id/vocab_size`.
+- `apply_chat_template(&[Message], &ChatOptions{tools: Option<Vec<serde_json::Value>>, add_generation_prompt: bool, open_thinking: bool}) -> Result<String>`; `Message{role, content, reasoning_content: Option<String>, tool_calls: Option<Vec<serde_json::Value>>}`.
+- `train::train_bpe(corpus_files, vocab_size, special_tokens, out_dir)`: byte-level BPE, same pre-tokenizer/decoder settings as the reference `train_tokenizer.py`, special tokens first so `<|endoftext|>`=0, `<|im_start|>`=1, `<|im_end|>`=2 exactly like the reference; writes `tokenizer.json` + a `tokenizer_config.json` copying the reference template when asked.
+
+## rustral-data
+- `JsonlIndex`: builds (and optionally caches next to the file as `.idx`) a byte-offset index so a 10 GB jsonl is randomly accessible without loading it; `get(i) -> Result<serde_json::Value>`; malformed lines produce a typed error with line number (never silently skipped).
+- `PretrainDataset`: sample `{"text": ...}`; tokens = `[bos] + encode(text)[:max_len-2] + [eos]`, right-padded with pad; `labels = ids` with `-100` where id==pad.
+- `SftDataset` mirroring reference semantics: `conversations` entries have `role`, `content`, optional `reasoning_content`, `tools` (JSON string on the system message), `tool_calls` (JSON string); `pre_processing_chat` (add one of the 10 reference system prompts with probability `add_system_ratio=0.2` unless tools present or first role is system; seeded RNG); render via `apply_chat_template`; `post_processing_chat` (remove the empty `<think>\n\n</think>\n\n` with probability 0.8, seeded and overridable for tests); tokenise the FULL text; **compute labels on the full, untruncated id sequence**: label span = tokens after `<|im_start|>assistant\n` up to and including the following `<|im_end|>\n` tokens (exactly like reference `generate_labels`).
+- **Truncation policy (the fix for #887):** after labelling the full sequence, truncate right to `max_len`. If NO supervised token remains inside `max_len`, the sample is *not* emitted: it is counted as `dropped_no_supervision` in `DatasetStats` and the loader moves to another sample; a warning with the counts is logged once per epoch. Partially truncated replies are kept (labels cut at max_len) and counted `truncated`. `DatasetStats{total_seen, emitted, truncated, dropped_no_supervision, malformed}` is queryable and printed by the CLI later.
+- `Batch{input_ids: Tensor [B,T] (I64), labels: Tensor [B,T] (I64)}` via `candle-core` (CPU), `Collator`, and a seeded shuffling `EpochSampler` with `skip_batches(n)` for resume.
+
+## Done when (run from repo root)
+1. `cargo fmt --all -- --check`, `cargo clippy -p rustral-tokenizer -p rustral-data --all-targets -- -D warnings`, `cargo test -p rustral-tokenizer -p rustral-data` all pass.
+2. `tests/parity.rs` in rustral-tokenizer reads `fixtures/tokenizer_cases.json` (keys `chat`, `encode`, `special`): for EVERY chat case the rendered text equals `text` exactly and `encode(text)` (no extra special tokens) equals `ids`; every `encode` case matches; special ids and vocab size (6400) match.
+3. In rustral-data tests (using `fixtures/tokenizer.json`+`tokenizer_config.json` and small synthetic jsonl files written to a temp dir): (a) SFT multi-turn sample: the set of label positions equals the assistant reply spans (including `<|im_end|>\n`), asserted token-by-token against a span computed independently in the test; (b) a sample whose system+user prefix alone is longer than `max_len` is dropped, `dropped_no_supervision == 1`, and no emitted batch row has all labels -100; (c) a sample whose reply is cut by `max_len` is kept with a non-empty label prefix and `truncated == 1`; (d) pretrain sample layout `[bos, ..., eos, pad...]` with correct -100 mask; (e) `JsonlIndex` returns the right record for index N on a 1000-line file and reports a malformed line number; (f) the EpochSampler with the same seed yields identical order and `skip_batches` resumes at the right place; (g) `train_bpe` on a ~200-line synthetic corpus with vocab_size 300 yields ids 0/1/2 for `<|endoftext|>`, `<|im_start|>`, `<|im_end|>` and a vocab of at most 300.
+4. Each crate has a short README.md.
+
+## Constraints
+No `unsafe`; no `unwrap/expect` outside tests; files < 400 lines each; deterministic given a seed.
