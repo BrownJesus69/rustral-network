@@ -7,11 +7,13 @@
 
 #![deny(missing_docs)]
 
+pub mod activation_checkpoint;
 pub mod attention;
 mod chunked_attn;
 pub mod config;
 pub mod convert;
 pub mod error;
+pub mod fused;
 pub mod generate;
 pub mod hidden;
 mod kv_cache;

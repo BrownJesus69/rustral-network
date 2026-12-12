@@ -6,7 +6,7 @@ See [`ISSUES.md`](ISSUES.md) for the list of upstream issues addressed by design
 
 ## Status (what is verified, what is not)
 
-Verified on Windows 11, CPU only (i9-14900HX), `cargo test --workspace`: 70 tests passing, `clippy -D warnings` and `fmt` clean.
+Verified on Windows 11 (i9-14900HX): CPU `cargo test --workspace` has 71 passing tests; workspace build, `clippy -D warnings` and `fmt` pass without CUDA. CUDA fused forward/backward and checkpoint gradient tests also pass on the RTX 4080 Laptop.
 
 - **Numerical parity with the original PyTorch code**: golden fixtures (dense, MoE top-1, MoE top-2, YaRN) match logits to 1e-4, loss to 1e-5, KV-cache decoding and greedy generation exactly (`crates/rustral-model/tests/parity.rs`; fixtures are produced by `tools/gen_fixtures.py` from the original repo).
 - **Upstream checkpoint compatibility**: a full-size (63.9M-parameter, default config) checkpoint saved as a `.pth` by the original code converts with `rustral convert --from-pth` and the Rust forward pass matches PyTorch logits to ~5e-6 (see `tools/gen_pth_compat.py`, `crates/rustral-model/examples/logits.rs`). Not yet tried on the published pretrained MiniMind weights.
@@ -15,7 +15,7 @@ Verified on Windows 11, CPU only (i9-14900HX), `cargo test --workspace`: 70 test
 - **Measured CPU speed** (see `BENCHMARKS.md`): prefill ~1.4x and KV-cache decode ~1.13x faster than the first working version.
 
 Not verified / known limits:
-- **CUDA is verified** on one machine (RTX 4080 Laptop, CUDA 13.4, Windows): forward pass matches PyTorch to 3e-6 and training is ~28x faster than CPU on a 5M model. See [`docs/CUDA.md`](docs/CUDA.md). The 64M model (seq 340) trains at ~15-17k tokens/s in bf16 mixed precision with chunked attention (batch 16 fits in 12 GB), roughly 1.4x faster than before the GPU work but still well below what PyTorch with flash-attention would reach: fused norm/RoPE/attention kernels with backward and activation checkpointing are not done yet (see `BENCHMARKS.md`). Metal is compiled behind a feature but has never been run.
+- **CUDA is verified** on one machine (RTX 4080 Laptop 12 GB, CUDA 13.4, Windows). Differentiable fused RMSNorm, QK-norm/RoPE, SwiGLU and cross-entropy are enabled by default (`--fused-ops on|off`); optional `--grad-checkpoint` trades recomputation for memory. In 40-step 64M runs (seq 340), bf16 batch 16 improved from **16047.0 to 27996.9 mean logged tok/s**, with sampled device peak **10459 to 3918 MiB**; fused batch 24/32 reached **29320.2 / 29568.5 tok/s**. These means use logged rates at steps 20/30/40. F32 gains are smaller. Two unfused batch-32 cells were bounded/invalid, including one cleanup failure that breached ten minutes; the complete matrix and audit are in [`BENCHMARKS.md`](BENCHMARKS.md). Attention is still query-chunked; FlashAttention dependency acquisition failed and its build/performance are unverified. See [`docs/CUDA.md`](docs/CUDA.md) for commands and limits. Metal has never been run.
 - MKL builds but could not run on the dev machine (missing Intel runtime DLL).
 - GRPO ships rule-based rewards only; neural reward models are not ported.
 - No real-scale training run has been done, so there are no quality numbers (loss/perplexity vs the original) yet.

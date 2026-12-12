@@ -12,7 +12,6 @@ use crate::rope::{apply_rope_fused_bhtd, apply_rotary_pos_emb, RopeSlice};
 pub use crate::kv_cache::KvCache;
 
 /// Repeats key/value heads `n_rep` times along the head dimension using `expand` + `reshape`.
-///
 /// Input shape: `[B, T, n_kv_heads, head_dim]`.
 /// Output shape: `[B, T, n_kv_heads * n_rep, head_dim]`.
 pub fn repeat_kv(x: &Tensor, n_rep: usize) -> Result<Tensor> {
@@ -179,10 +178,7 @@ impl Attention {
 
         let (xq, xk, xv) = self.project_qkv(x, bsz, seq_len)?;
 
-        let xq = self.q_norm.forward(&xq)?;
-        let xk = self.k_norm.forward(&xk)?;
-
-        let (xq_bhtd, xk_bhtd) = self.apply_rope(xq, xk, rope, bsz, seq_len)?;
+        let (xq_bhtd, xk_bhtd) = self.norm_rope(xq, xk, rope, bsz, seq_len)?;
         let xv_bhtd = if seq_len == 1 {
             xv.contiguous()?
                 .reshape((bsz, self.n_kv_heads, 1, self.head_dim))?
@@ -268,6 +264,46 @@ impl Attention {
             self.k_proj.forward(x)?.reshape(kv_shape)?,
             self.v_proj.forward(x)?.reshape(kv_shape)?,
         ))
+    }
+
+    pub(crate) fn norm_rope(
+        &self,
+        xq: Tensor,
+        xk: Tensor,
+        rope: RopeSlice<'_>,
+        bsz: usize,
+        seq_len: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        if crate::fused::enabled(&xq)
+            && rope.cos.rank() == 2
+            && rope.sin.rank() == 2
+            && !rope.cos.track_op()
+            && !rope.sin.track_op()
+        {
+            return Ok((
+                crate::fused::qk_rope(
+                    &xq,
+                    self.q_norm.weight(),
+                    self.q_norm.eps(),
+                    rope.cos,
+                    rope.sin,
+                )?,
+                crate::fused::qk_rope(
+                    &xk,
+                    self.k_norm.weight(),
+                    self.k_norm.eps(),
+                    rope.cos,
+                    rope.sin,
+                )?,
+            ));
+        }
+        self.apply_rope(
+            self.q_norm.forward(&xq)?,
+            self.k_norm.forward(&xk)?,
+            rope,
+            bsz,
+            seq_len,
+        )
     }
 
     pub(crate) fn apply_rope(

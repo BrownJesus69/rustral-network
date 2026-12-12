@@ -101,9 +101,7 @@ impl Attention {
         let qkv_ms = elapsed_ms(t0);
 
         let t1 = Instant::now();
-        let xq = self.q_norm.forward(&xq)?;
-        let xk = self.k_norm.forward(&xk)?;
-        let (xq_bhtd, xk_bhtd) = self.apply_rope(xq, xk, rope, bsz, seq_len)?;
+        let (xq_bhtd, xk_bhtd) = self.norm_rope(xq, xk, rope, bsz, seq_len)?;
         let xv_bhtd = if seq_len == 1 {
             xv.contiguous()?
                 .reshape((bsz, self.n_kv_heads, 1, self.head_dim))?

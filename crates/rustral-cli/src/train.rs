@@ -67,6 +67,12 @@ pub(crate) struct LoraTrainArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct TrainArgs {
+    /// Recompute decoder layers during backward to reduce activation memory.
+    #[arg(long, default_value_t = false)]
+    pub grad_checkpoint: bool,
+    /// Enable fused CUDA training operations (CPU keeps the reference path).
+    #[arg(long, default_value = "on", value_parser = ["on", "off"])]
+    pub fused_ops: String,
     /// Input JSONL dataset path.
     #[arg(long)]
     pub data: PathBuf,
@@ -275,6 +281,8 @@ pub(crate) fn build_train_config(
 }
 
 fn run_train(mode: TrainMode, args: TrainArgs, lora_config: Option<LoraConfig>) -> Result<()> {
+    rustral_model::fused::set_enabled(args.fused_ops == "on");
+    rustral_model::activation_checkpoint::set_enabled(args.grad_checkpoint);
     let tokenizer = load_tokenizer(&args.tokenizer)?;
     let config = build_train_config(mode, &args, lora_config, tokenizer.vocab_size())?;
     let options = TrainRuntimeOptions {

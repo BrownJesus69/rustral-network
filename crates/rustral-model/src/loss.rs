@@ -24,19 +24,14 @@ pub fn causal_lm_loss(logits: &Tensor, labels: &Tensor) -> Result<Tensor> {
         });
     }
 
-    let logits_f32 = logits.to_dtype(DType::F32)?;
     let device = logits.device();
     if seq_len < 2 || bsz == 0 {
         let zero = Tensor::zeros((), DType::F32, device)?;
-        return Ok(logits_f32.sum_all()?.mul(&zero)?);
+        return Ok(logits.to_dtype(DType::F32)?.sum_all()?.mul(&zero)?);
     }
 
     let shift_len = seq_len - 1;
     let n = bsz * shift_len;
-    let shift_logits = logits_f32
-        .narrow(1, 0, shift_len)?
-        .contiguous()?
-        .reshape((n, vocab_size))?;
     let shift_labels = labels
         .narrow(1, 1, shift_len)?
         .contiguous()?
@@ -63,6 +58,14 @@ pub fn causal_lm_loss(logits: &Tensor, labels: &Tensor) -> Result<Tensor> {
         }
     }
 
+    if crate::fused::enabled(logits) && vocab_size > 0 {
+        return Ok(crate::fused::cross_entropy(logits, labels, valid_count)?);
+    }
+    let shift_logits = logits
+        .to_dtype(DType::F32)?
+        .narrow(1, 0, shift_len)?
+        .contiguous()?
+        .reshape((n, vocab_size))?;
     if valid_count == 0 {
         let zero = Tensor::zeros((), DType::F32, device)?;
         return Ok(shift_logits.sum_all()?.mul(&zero)?);

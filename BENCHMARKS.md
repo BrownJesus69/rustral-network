@@ -134,4 +134,95 @@ Overall: best sustained throughput went from ~11.6k to ~16-17k tok/s (about 1.4x
 
 **What the profile says is still slow:** backward is ~70% of a step, and in bf16 the decomposed elementwise ops (RMSNorm, QK-norm + RoPE, softmax) dominate the forward pass, not the matmuls. Fused kernels with backward (RMSNorm, RoPE, flash-style attention) are the next real gain; candle's fused RMSNorm/RoPE ops only have forward kernels, so training uses the decomposed versions.
 
-**Not done / rejected:** activation checkpointing and `candle-flash-attn` were planned for a follow-up (08b) and have not been attempted. The Gemini (`agy`) job that did most of this ran out of quota mid-way; the final tolerance fix, benchmark sweep and docs were finished by hand.
+The figures above are historical measurements before the differentiable fused kernels. Current 08b measurements and limits follow.
+
+## Differentiable fused kernels and checkpointing (08b, measured 2026-12-12)
+
+The retained implementation fuses RMSNorm, QK-norm plus rotate-half RoPE/layout conversion, SwiGLU, and shifted causal cross-entropy, including backward kernels. It compiles embedded CUDA source with NVRTC once per process. `--fused-ops on|off` defaults to on for CUDA; `--grad-checkpoint` is optional and off by default. CPU execution retains the reference operations.
+
+### Method and full final matrix
+
+Same RTX 4080 Laptop 12 GB, Windows 11/WDDM, CUDA 13.4, release build through `scripts/cuda-env.bat`. Dense 63,912,192-parameter model: hidden 768, 8 layers, 8 Q heads / 4 KV heads, head width 96, intermediate 2432, vocabulary 6400; sequence 340, query chunks 128, accumulation 1, f32 master weights, seed 42, 50 epochs capped at 40 optimizer steps, LR 5e-4. Dataset: `D:\Coding\_scratch\e2e\corpus.jsonl`; tokenizer: `fixtures`. Runs are sequential, one trial per cell.
+
+`mean logged tok/s` is the arithmetic mean of the actual single-step rates printed at steps 20, 30 and 40. The last printed rate is also shown. These are measured training-step rates, not total-run tokens divided by wall time: initial NVRTC compilation/warmup and checkpoint saving are excluded. Averages are not computed for incomplete/invalid cells. Laptop clock/thermal variation and allocator state affect single trials; small differences are not evidence of a speedup.
+
+Peak memory is the maximum device-wide `nvidia-smi memory.used` sample (approximately 0.5-second sampling, including startup/save). It includes graphics/context/workspace memory and can miss shorter peaks. After-step-1 is the trainer's actual CUDA used-memory snapshot, from a different API. Neither column is process-only tensor allocation, and neither is an estimated model-memory formula.
+
+| dtype | batch | fused | checkpoint | mean logged tok/s (20/30/40) | step-40 tok/s | sampled peak MiB | after-step-1 MiB | result |
+| --- | ---: | --- | --- | ---: | ---: | ---: | ---: | --- |
+| bf16 | 8 | off | off | 14098.1 | 14303.4 | 7457 | 2288.5 | 40 steps, exit 0 |
+| bf16 | 8 | off | on | 12199.5 | 12269.1 | 3955 | 2352.5 | 40 steps, exit 0 |
+| bf16 | 8 | on | off | 24711.5 | 24701.2 | 3228 | 2352.5 | 40 steps, exit 0 |
+| bf16 | 8 | on | on | 21163.8 | 21351.3 | 2936 | 2352.5 | 40 steps, exit 0 |
+| bf16 | 16 | off | off | 16047.0 | 16282.1 | 10459 | 2384.5 | 40 steps, exit 0 |
+| bf16 | 16 | off | on | 14212.8 | 15383.6 | 6069 | 2416.5 | 40 steps, exit 0 |
+| bf16 | 16 | on | off | 27996.9 | 27461.3 | 3918 | 2352.5 | 40 steps, exit 0 |
+| bf16 | 16 | on | on | 22803.2 | 22452.3 | 3307 | 2320.5 | 40 steps, exit 0 |
+| bf16 | 24 | off | off | 2622.9 | 2759.8 | 11880 | 2416.5 | 40 steps, exit 0 |
+| bf16 | 24 | off | on | 14238.2 | 15194.2 | 7859 | 2320.5 | 40 steps, exit 0 |
+| bf16 | 24 | on | off | 29320.2 | 29457.0 | 4824 | 2352.5 | 40 steps, exit 0 |
+| bf16 | 24 | on | on | 24728.7 | 25043.0 | 3769 | 2352.5 | 40 steps, exit 0 |
+| bf16 | 32 | off | off | — | — | 11955 | 2416.5 | excluded after deadline; valid log through step 30 (1106.4 tok/s) |
+| bf16 | 32 | off | on | 13897.3 | 14310.0 | 9232 | 2384.5 | 40 steps, exit 0 |
+| bf16 | 32 | on | off | 29568.5 | 29040.1 | 7625 | 2320.5 | 40 steps, exit 0 |
+| bf16 | 32 | on | on | 25366.2 | 29047.5 | 4592 | 2288.5 | 40 steps, exit 0 |
+| f32 | 8 | off | off | 9851.9 | 10310.5 | 8884 | 2474.5 | 40 steps, exit 0 |
+| f32 | 8 | off | on | 8840.9 | 9164.6 | 3709 | 2346.5 | 40 steps, exit 0 |
+| f32 | 8 | on | off | 13967.0 | 12811.0 | 4202 | 2378.5 | 40 steps, exit 0 |
+| f32 | 8 | on | on | 12030.4 | 12409.4 | 2986 | 2314.5 | 40 steps, exit 0 |
+| f32 | 16 | off | off | 12236.1 | 13780.7 | 11442 | 2410.5 | 40 steps, exit 0 |
+| f32 | 16 | off | on | 10289.7 | 10913.4 | 5059 | 2314.5 | 40 steps, exit 0 |
+| f32 | 16 | on | off | 17860.0 | 17550.9 | 7074 | 2314.5 | 40 steps, exit 0 |
+| f32 | 16 | on | on | 13725.9 | 14544.2 | 4074 | 2282.5 | 40 steps, exit 0 |
+| f32 | 24 | off | off | 1576.4 | 1954.0 | 11879 | 2826.5 | 40 steps, exit 0 |
+| f32 | 24 | off | on | 10096.8 | 10544.9 | 6470 | 2250.5 | 40 steps, exit 0 |
+| f32 | 24 | on | off | 18201.4 | 20797.3 | 9962 | 2218.5 | 40 steps, exit 0 |
+| f32 | 24 | on | on | 15325.8 | 16202.8 | 3818 | 2250.5 | 40 steps, exit 0 |
+| f32 | 32 | off | off | — | — | 11977 | 2890.5 | 530 s timeout; last log step 30 (1075.8 tok/s) |
+| f32 | 32 | off | on | 9082.5 | 9112.2 | 7732 | 2314.5 | 40 steps, exit 0 |
+| f32 | 32 | on | off | 16308.1 | 11839.1 | 11700 | 2282.5 | 40 steps, exit 0 |
+| f32 | 32 | on | on | 15634.2 | 16270.9 | 4762 | 2282.5 | 40 steps, exit 0 |
+
+Raw per-run stderr/stdout, memory samples, and measurement records are under `target/08b-logs/matrix-cp{0,1}-{dtype}-b{batch}-{on,off}.*`. Parsed observations: `target/08b-final-results.json`. All completed runs had finite logged loss/gradient norm and zero skipped steps.
+
+**Timeout and cleanup audit:** the unfused, non-checkpointed batch-32 runs reached the 530-second watchdog. In the first bf16 trial, process-tree `taskkill` failed with Access denied; the child continued until its final log at 11:05:13 UTC, approximately 620 seconds after launch. This exceeded the required ten-minute command limit. Its post-watchdog step-40 data is excluded; the table retains only observations through step 30 before the deadline. The harness was changed to native `Stop-Process` plus `WaitForExit`, checks executable paths and rejects a pre-existing worktree training process. The subsequent f32 trial stopped at 530.367 seconds; its partial data is explicitly labeled. An interrupted trial started after the first cleanup failure was discarded and rerun. No worktree training process was left running.
+
+### Observed gains and limits
+
+- At bf16 batch 8, mean logged throughput improved from **14098.1 to 24711.5 tok/s**; sampled peak fell from **7457 to 3228 MiB**.
+- At bf16 batch 16, mean logged throughput improved from **16047.0 to 27996.9 tok/s (1.745x)**; sampled peak fell from **10459 to 3918 MiB**. The target of at least 1.5x is met at these equal batches.
+- Fused bf16 batch 24/32 completed without the old cliff: means **29320.2 / 29568.5 tok/s**, sampled peaks **4824 / 7625 MiB**. These larger-batch gains include avoiding the unfused memory cliff.
+- Checkpointing reduces memory and usually costs recomputation time at small batches. It can improve speed when avoiding the cliff: unfused bf16 batch 24 changed from **2622.9 to 14238.2 mean logged tok/s**, peak **11880 to 7859 MiB**. Fused f32 batch 32 changed from **11700 to 4762 MiB** sampled peak; mean logged rates **16308.1 / 15634.2 tok/s** (off/on checkpoint), with a particularly slow final non-checkpointed step.
+- F32 gains at batches 8 and 16 are smaller: mean rates **9851.9 -> 13967.0** and **12236.1 -> 17860.0 tok/s**. These cells do not reach 1.5x. F32 batch 32 still shows capacity pressure without checkpointing.
+- Matched f32 batch-16 seed-42 step-10 loss: **6.0572 off / 6.0572 on**, zero relative difference at printed precision, within the required 1%. Fused loss decreased to **5.7149** at step 40 (unfused **5.7150**). This is a short numerical/throughput validation, not a model-quality evaluation.
+
+### Kept steps, rejected variants, and unavailable work
+
+1. **Kept RMSNorm:** f32 accumulation and f32 weight gradients; f32/bf16/f16 input storage. Initial b8 step-40 A/B: **13782.9 off / 18842.4 on tok/s**, sampled peaks **7800 / 6878 MiB**.
+2. **Kept QK-norm + RoPE:** includes layout conversion, preserves intermediate reduced-precision rounding. Initial b8 final rate **20480.6 tok/s**, peak **6261 MiB**.
+3. **Kept SwiGLU:** initial b8 final rate **23914.6 tok/s**, peak **6261 MiB**; clean b16 final **25929.9 tok/s**, peak **8814 MiB**. Isolated bf16 [2720,2432] forward/backward trials: reference **3.078496 / 2.702114 ms**, fused **1.851478 / 1.631534 ms**. Residual-add fusion was optional and not implemented; no profile evidence justified it.
+4. **Kept cross-entropy:** initial b8 final **23840.8 tok/s**, peak **3219 MiB**; b16 final **28261.8 tok/s**, peak **4015 MiB**. Label validation, ignore_index=-100, finite zero loss and exact zero gradients for zero-valid batches are covered.
+5. **Kept optional activation checkpointing:** explicit reverse-layer recomputation and parameter-only GradStore accumulation, including tied embeddings, MoE auxiliary losses and LoRA. **Rejected whole-GradStore merging:** Candle also returns gradients for constants; retaining them across layers defeated memory savings. Fixed to accumulate only original trainable parameter leaves. Also fixed detached first-pass CPU norms selecting an inference rounding path. An early overlapping GPU timing/training trial was excluded and rerun sequentially.
+6. **FlashAttention unavailable and reverted:** optional `candle-flash-attn 0.11.1` was not cached. Offline Cargo reported `no matching package named candle-flash-attn found`; an online retry (30-second HTTP timeout, zero retries) failed to connect to `index.crates.io:443` while fetching registry `config.json`. No feature/dependency remains. Windows/MSVC/CUDA build compatibility and performance could not be tested. Log: `target/08b-flash-attempt.log`.
+
+CUDA parity tests compare forward/input/weight gradients to CPU and eager GPU references using relative max-norm error (1e-5 f32, 2e-2 bf16/f16). They cover odd sizes, head widths 64/96, offset RoPE tables, invalid/ignored labels and trainable table gradients. Normalization widths above 12288 use reference math to respect the backward kernel's 48 KiB shared-memory bound; additional 16385/12290-width tests pass. CPU checkpoint tests compare every parameter gradient within 1e-5 absolute on dense, tied, MoE and LoRA models with masks/chunks/loss scaling. The four PyTorch fixture parity tests remain unchanged.
+
+### What remains slow (retained path)
+
+A separate synchronized `--profile` run used bf16 batch 16, fused on, checkpoint off, chunks 128 and 20 steps. The step-20 report averages steps 11-20, excluding NVRTC warmup: **195.09 ms/step** = data **5.24**, H2D **0.03**, forward **33.98**, loss **0.48**, backward **125.37 (64.3%)**, clipping **8.58**, AdamW **21.40 ms (11.0%)**. Backward remains dominant; optimizer/clipping are now material too. The first ten-step average includes compilation and is not a steady-state result.
+
+The separately synchronized per-op forward capture at step 2 totals **69.52 ms**: norms **6.12**, QK-norm/RoPE **5.25**, scores/mask/softmax/value attention **25.00**, MLP **21.10**, QKV projections **7.12**, output projections **2.19**, embedding **0.13**, LM head **2.60 ms**. Those extra per-block synchronizations make this total different from the phase average. Attention is still decomposed/query-chunked; no flash-style attention/backward is present. Log: `target/08b-final-profile.log`.
+
+### Final verification
+
+| Command | Observed result |
+| --- | --- |
+| `cargo fmt --all -- --check` | exit 0, no output |
+| `cargo clippy --workspace --all-targets -- -D warnings` | exit 0, Finished dev profile, no warnings |
+| `cargo build --workspace` | exit 0, Finished dev profile |
+| `cargo test --workspace` | exit 0; 71 passed, 0 failed, 0 ignored |
+| `cmd /c scripts\cuda-env.bat cargo test --workspace --features cuda` | exit 0; 78 passed, 0 failed, 1 ignored |
+
+The ignored test is the explicitly invoked manual `swiglu_gpu_timing` performance measurement; all correctness tests ran. Local raw outputs: `target/08b-final-cpu-{fmt,clippy,build,test}.log` and `target/08b-final-cuda-test.log`. An existing device-resolution test that assumed CUDA was absent was corrected to check actual accelerator availability; no correctness test was disabled.
+
+Detailed per-step evidence and implementation notes: `plans/out/08b-progress.md`.

@@ -39,7 +39,7 @@ impl TrainLoop {
         options: &TrainRuntimeOptions,
     ) -> Result<(TrainReport, TrainState)> {
         let adapter = LmBatchSourceAdapter::new(source);
-        let mut objective = CausalLmObjective;
+        let mut objective = CausalLmObjective::default();
         Self::run_objective_with_options(config, &adapter, &mut objective, hooks, options)
     }
 
@@ -166,7 +166,7 @@ impl TrainLoop {
                         profiler.sync(&resolved.device)?;
                         let t_bwd = profiler.start();
                         let scaled = (&total_loss / (config.accum_steps as f64))?;
-                        let grads = scaled.backward()?;
+                        let grads = objective.backward(&scaled)?;
                         grad_acc.accumulate(optimizer.params(), &grads)?;
                         step_timings.backward_ms += profiler.finish(t_bwd, &resolved.device)?;
                     }

@@ -166,6 +166,11 @@ pub struct StepLoss {
 /// so gradient accumulation, global-norm clipping, NaN/inf step skipping, LR scheduling, and
 /// checkpointing live in a single code path (structural fix for upstream #853).
 pub trait StepObjective {
+    /// Backpropagates a scaled micro-batch loss; objectives may recompute activations.
+    fn backward(&mut self, loss: &Tensor) -> Result<candle_core::backprop::GradStore> {
+        Ok(loss.backward()?)
+    }
+
     /// Called once after `TrainLoop` builds or restores the trainable model and resolves device/dtype.
     fn on_init(
         &mut self,

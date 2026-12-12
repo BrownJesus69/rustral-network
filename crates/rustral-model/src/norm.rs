@@ -5,6 +5,19 @@ use candle_nn::{Init, VarBuilder};
 
 use crate::error::Result;
 
+thread_local! { static REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) }; }
+
+pub(crate) fn with_reference<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            REFERENCE.set(self.0);
+        }
+    }
+    let _restore = Restore(REFERENCE.replace(true));
+    f()
+}
+
 /// RMSNorm layer that computes normalization in `f32` and casts back to the input dtype.
 #[derive(Debug, Clone)]
 pub struct RmsNorm {
@@ -29,12 +42,19 @@ impl RmsNorm {
         &self.weight
     }
 
+    pub(crate) fn eps(&self) -> f64 {
+        self.eps
+    }
+
     /// Applies RMSNorm along the last dimension.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
+        if crate::fused::enabled(x) {
+            return Ok(crate::fused::rms_norm(x, &self.weight, self.eps)?);
+        }
         let orig_dtype = x.dtype();
         // `candle_nn::ops::rms_norm` accumulates in f32 without autograd backward support, so
         // use it only when neither input nor weight tracks autograd ops.
-        if !x.track_op() && !self.weight.track_op() {
+        if !x.track_op() && !self.weight.track_op() && !REFERENCE.get() {
             if orig_dtype == DType::F32 && self.weight.dtype() == DType::F32 {
                 let x_c = x.contiguous()?;
                 let w_c = self.weight.contiguous()?;

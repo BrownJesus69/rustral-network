@@ -2287,6 +2287,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "criterion",
+ "half",
  "rand",
  "safetensors 0.6.2",
  "serde",

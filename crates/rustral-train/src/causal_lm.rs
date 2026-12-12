@@ -1,6 +1,6 @@
 //! Default causal language modeling [`StepObjective`] used by `pretrain`, `sft`, and `lora`.
 
-use candle_core::{DType, Device};
+use candle_core::{DType, Device, Tensor};
 use rustral_data::TrainBatch;
 use rustral_model::{causal_lm_loss, RustralModel};
 
@@ -9,9 +9,35 @@ use crate::error::{Result, TrainError};
 use crate::profiler::{StepPhaseTimings, TrainProfiler};
 
 /// Default causal language modeling objective used by `pretrain`, `sft`, and `lora`.
-pub(crate) struct CausalLmObjective;
+#[derive(Default)]
+pub(crate) struct CausalLmObjective {
+    checkpoint: Option<rustral_model::activation_checkpoint::CheckpointTape>,
+}
+
+impl CausalLmObjective {
+    fn forward(
+        &mut self,
+        model: &RustralModel,
+        ids: &Tensor,
+    ) -> Result<rustral_model::ModelOutput> {
+        self.checkpoint = None;
+        if rustral_model::activation_checkpoint::enabled() {
+            let (out, tape) = model.forward_checkpointed(ids, None)?;
+            self.checkpoint = Some(tape);
+            Ok(out)
+        } else {
+            Ok(model.forward(ids, None, None, true)?)
+        }
+    }
+}
 
 impl StepObjective for CausalLmObjective {
+    fn backward(&mut self, loss: &Tensor) -> Result<candle_core::backprop::GradStore> {
+        match self.checkpoint.take() {
+            Some(tape) => Ok(tape.backward(loss)?),
+            None => Ok(loss.backward()?),
+        }
+    }
     fn compute_loss(
         &mut self,
         model: &RustralModel,
@@ -27,7 +53,7 @@ impl StepObjective for CausalLmObjective {
         let (bsz, seq_len) = lm_batch.dims()?;
         let input_ids = lm_batch.input_ids.to_device(device)?;
         let labels = lm_batch.labels.to_device(device)?;
-        let out = model.forward(&input_ids, None, None, true)?;
+        let out = self.forward(model, &input_ids)?;
         let lm_loss = causal_lm_loss(&out.logits, &labels)?;
         let aux_val = out.aux_loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
         let total = (lm_loss + &out.aux_loss)?;
@@ -67,12 +93,13 @@ impl StepObjective for CausalLmObjective {
 
         let capture_ops = profiler.should_capture_layer_breakdown(next_step, total_steps);
         let t_fwd = profiler.start();
-        let out = if capture_ops {
+        self.checkpoint = None;
+        let out = if capture_ops && !rustral_model::activation_checkpoint::enabled() {
             let (out, bd) = model.forward_profiled(&input_ids, None, None, true)?;
             profiler.log_layer_breakdown(next_step, &bd);
             out
         } else {
-            model.forward(&input_ids, None, None, true)?
+            self.forward(model, &input_ids)?
         };
         timings.forward_ms += profiler.finish(t_fwd, device)?;
 
