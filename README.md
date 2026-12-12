@@ -6,7 +6,7 @@ See [`ISSUES.md`](ISSUES.md) for the list of upstream issues addressed by design
 
 ## Status (what is verified, what is not)
 
-Verified on Windows 11, CPU only (i9-14900HX), `cargo test --workspace`: 67 tests passing, `clippy -D warnings` and `fmt` clean.
+Verified on Windows 11, CPU only (i9-14900HX), `cargo test --workspace`: 70 tests passing, `clippy -D warnings` and `fmt` clean.
 
 - **Numerical parity with the original PyTorch code**: golden fixtures (dense, MoE top-1, MoE top-2, YaRN) match logits to 1e-4, loss to 1e-5, KV-cache decoding and greedy generation exactly (`crates/rustral-model/tests/parity.rs`; fixtures are produced by `tools/gen_fixtures.py` from the original repo).
 - **Upstream checkpoint compatibility**: a full-size (63.9M-parameter, default config) checkpoint saved as a `.pth` by the original code converts with `rustral convert --from-pth` and the Rust forward pass matches PyTorch logits to ~5e-6 (see `tools/gen_pth_compat.py`, `crates/rustral-model/examples/logits.rs`). Not yet tried on the published pretrained MiniMind weights.
