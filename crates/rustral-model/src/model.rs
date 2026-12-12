@@ -11,7 +11,7 @@ use crate::error::{ModelError, Result};
 use crate::lora::{LoraConfig, LoraLinear};
 use crate::mlp::Mlp;
 use crate::norm::RmsNorm;
-use crate::rope::precompute_freqs_cis;
+use crate::rope::{precompute_freqs_cis, RopeSlice};
 
 /// Outputs returned by [`RustralModel::forward`] and [`RustralModel::forward_with_logits_to_keep`].
 #[derive(Debug, Clone)]
@@ -34,32 +34,20 @@ struct DecoderLayer {
 
 impl DecoderLayer {
     fn load(config: &RustralConfig, vb: VarBuilder) -> Result<Self> {
-        let self_attn = Attention::load(config, vb.pp("self_attn"))?;
-        let input_layernorm = RmsNorm::load(
-            config.hidden_size,
-            config.rms_norm_eps,
-            vb.pp("input_layernorm"),
-        )?;
-        let post_attention_layernorm = RmsNorm::load(
-            config.hidden_size,
-            config.rms_norm_eps,
-            vb.pp("post_attention_layernorm"),
-        )?;
-        let mlp = Mlp::load(config, vb.pp("mlp"))?;
+        let (h, eps) = (config.hidden_size, config.rms_norm_eps);
         Ok(Self {
-            self_attn,
-            input_layernorm,
-            post_attention_layernorm,
-            mlp,
+            self_attn: Attention::load(config, vb.pp("self_attn"))?,
+            input_layernorm: RmsNorm::load(h, eps, vb.pp("input_layernorm"))?,
+            post_attention_layernorm: RmsNorm::load(h, eps, vb.pp("post_attention_layernorm"))?,
+            mlp: Mlp::load(config, vb.pp("mlp"))?,
         })
     }
 
     fn forward(
         &self,
         hidden_states: &Tensor,
-        cos: &Tensor,
-        sin: &Tensor,
-        layer_cache: Option<&mut Option<(Tensor, Tensor)>>,
+        rope: RopeSlice<'_>,
+        kv_cache: Option<(&mut KvCache, usize)>,
         attention_mask: Option<&Tensor>,
         train: bool,
     ) -> Result<(Tensor, Tensor)> {
@@ -67,7 +55,7 @@ impl DecoderLayer {
         let normed = self.input_layernorm.forward(hidden_states)?;
         let attn_out = self
             .self_attn
-            .forward(&normed, cos, sin, layer_cache, attention_mask)?;
+            .forward_cached(&normed, rope, kv_cache, attention_mask)?;
         let hidden_states = (residual + attn_out)?;
 
         let mlp_in = self.post_attention_layernorm.forward(&hidden_states)?;
@@ -96,6 +84,8 @@ pub struct RustralModel {
     lm_head: Linear,
     freqs_cos: Tensor,
     freqs_sin: Tensor,
+    freqs_cos_half: Tensor,
+    freqs_sin_half: Tensor,
     device: Device,
 }
 
@@ -136,6 +126,9 @@ impl RustralModel {
             config.rope_scaling.as_ref(),
             &device,
         )?;
+        let half_dim = config.head_dim / 2;
+        let freqs_cos_half = freqs_cos.narrow(1, 0, half_dim)?.contiguous()?;
+        let freqs_sin_half = freqs_sin.narrow(1, 0, half_dim)?.contiguous()?;
 
         Ok(Self {
             config: config.clone(),
@@ -145,6 +138,8 @@ impl RustralModel {
             lm_head,
             freqs_cos,
             freqs_sin,
+            freqs_cos_half,
+            freqs_sin_half,
             device,
         })
     }
@@ -263,30 +258,25 @@ impl RustralModel {
 
         let cos = self.freqs_cos.narrow(0, start_pos, seq_len)?;
         let sin = self.freqs_sin.narrow(0, start_pos, seq_len)?;
+        let cos_half = self.freqs_cos_half.narrow(0, start_pos, seq_len)?;
+        let sin_half = self.freqs_sin_half.narrow(0, start_pos, seq_len)?;
+        let rope = RopeSlice {
+            cos: &cos,
+            sin: &sin,
+            cos_half: Some(&cos_half),
+            sin_half: Some(&sin_half),
+        };
 
         let mut hidden = self.embed_tokens.forward(input_ids)?;
         let mut aux_loss = Tensor::zeros((), DType::F32, &self.device)?;
-
-        match cache {
-            Some(kv) => {
-                for (layer, slot) in self.layers.iter().zip(kv.layers_mut().iter_mut()) {
-                    let (next_hidden, layer_aux) =
-                        layer.forward(&hidden, &cos, &sin, Some(slot), attention_mask, train)?;
-                    hidden = next_hidden;
-                    if self.config.use_moe && train && self.config.router_aux_loss_coef > 0.0 {
-                        aux_loss = (aux_loss + layer_aux)?;
-                    }
-                }
-            }
-            None => {
-                for layer in &self.layers {
-                    let (next_hidden, layer_aux) =
-                        layer.forward(&hidden, &cos, &sin, None, attention_mask, train)?;
-                    hidden = next_hidden;
-                    if self.config.use_moe && train && self.config.router_aux_loss_coef > 0.0 {
-                        aux_loss = (aux_loss + layer_aux)?;
-                    }
-                }
+        let mut cache = cache;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let kv_slot = cache.as_deref_mut().map(|kv| (kv, layer_idx));
+            let (next_hidden, layer_aux) =
+                layer.forward(&hidden, rope, kv_slot, attention_mask, train)?;
+            hidden = next_hidden;
+            if self.config.use_moe && train && self.config.router_aux_loss_coef > 0.0 {
+                aux_loss = (aux_loss + layer_aux)?;
             }
         }
 
@@ -294,7 +284,9 @@ impl RustralModel {
         let logits_input = if logits_to_keep == 0 || logits_to_keep >= seq_len {
             hidden.clone()
         } else {
-            hidden.narrow(1, seq_len - logits_to_keep, logits_to_keep)?
+            hidden
+                .narrow(1, seq_len - logits_to_keep, logits_to_keep)?
+                .contiguous()?
         };
         let logits = self.lm_head.forward(&logits_input)?;
 

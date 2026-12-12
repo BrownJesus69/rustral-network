@@ -32,6 +32,21 @@ impl RmsNorm {
     /// Applies RMSNorm along the last dimension.
     pub fn forward(&self, x: &Tensor) -> Result<Tensor> {
         let orig_dtype = x.dtype();
+        // `candle_nn::ops::rms_norm` accumulates in f32 without autograd backward support, so
+        // use it only when neither input nor weight tracks autograd ops.
+        if !x.track_op() && !self.weight.track_op() {
+            if orig_dtype == DType::F32 && self.weight.dtype() == DType::F32 {
+                let x_c = x.contiguous()?;
+                let w_c = self.weight.contiguous()?;
+                return Ok(candle_nn::ops::rms_norm(&x_c, &w_c, self.eps as f32)?);
+            }
+            if matches!(orig_dtype, DType::F16 | DType::BF16) {
+                let x_f32 = x.to_dtype(DType::F32)?.contiguous()?;
+                let w_f32 = self.weight.to_dtype(DType::F32)?.contiguous()?;
+                let scaled = candle_nn::ops::rms_norm(&x_f32, &w_f32, self.eps as f32)?;
+                return Ok(scaled.to_dtype(orig_dtype)?);
+            }
+        }
         let x_f32 = x.to_dtype(DType::F32)?;
         let variance = x_f32.sqr()?.mean_keepdim(D::Minus1)?;
         let denom = (variance + self.eps)?.sqrt()?;

@@ -9,6 +9,8 @@ repository.workspace = true
 [features]
 default = []
 cuda = ["candle-core/cuda", "candle-nn/cuda"]
+mkl = ["candle-core/mkl", "candle-nn/mkl"]
+accelerate = ["candle-core/accelerate", "candle-nn/accelerate"]
 
 [dependencies]
 candle-core = "0.11"
@@ -20,4 +22,9 @@ thiserror = "2"
 
 [dev-dependencies]
 approx = "0.5"
+criterion = { version = "0.5", default-features = false, features = ["cargo_bench_support"] }
 safetensors = "0.6"
+
+[[bench]]
+name = "model_bench"
+harness = false

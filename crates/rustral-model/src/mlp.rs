@@ -1,10 +1,8 @@
 //! Dense SwiGLU feed-forward and sorted-dispatch Mixture-of-Experts (MoE) layers.
 
 use candle_core::{DType, Tensor, D};
-use candle_nn::{
-    ops::{silu, softmax},
-    Linear, VarBuilder,
-};
+use candle_nn::ops::{silu, softmax, softmax_last_dim};
+use candle_nn::{Linear, VarBuilder};
 
 use crate::config::RustralConfig;
 use crate::error::{ModelError, Result};
@@ -168,7 +166,11 @@ impl MoeFeedForward {
         let x_flat = x.reshape((n_tokens, hidden_dim))?;
 
         let router_logits = self.gate.forward(&x_flat)?;
-        let scores = softmax(&router_logits, D::Minus1)?;
+        let scores = if !router_logits.track_op() {
+            softmax_last_dim(&router_logits.contiguous()?)?
+        } else {
+            softmax(&router_logits, D::Minus1)?
+        };
 
         // Top-k routing indices and probabilities via descending sort along the expert axis.
         let sorted_expert_order = scores.arg_sort_last_dim(false)?;

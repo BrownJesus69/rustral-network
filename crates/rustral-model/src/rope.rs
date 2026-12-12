@@ -96,6 +96,37 @@ fn rotate_half(x: &Tensor) -> Result<Tensor> {
     Ok(Tensor::cat(&[&neg_second, &first], D::Minus1)?)
 }
 
+/// Borrowed RoPE cos/sin slices for a forward call, with optional pre-sliced `[T, head_dim / 2]`
+/// tables for candle's fused `rotary_emb::rope`.
+#[derive(Clone, Copy)]
+pub(crate) struct RopeSlice<'a> {
+    pub(crate) cos: &'a Tensor,
+    pub(crate) sin: &'a Tensor,
+    pub(crate) cos_half: Option<&'a Tensor>,
+    pub(crate) sin_half: Option<&'a Tensor>,
+}
+
+/// Applies rotary position embeddings using candle's fused `rotary_emb::rope` on `[B, H, T, D]`
+/// tensors with pre-sliced `[T, head_dim / 2]` `cos_half`/`sin_half` tables.
+///
+/// Only valid for non-tracked inference tensors (no autograd backward).
+pub(crate) fn apply_rope_fused_bhtd(
+    q_bhtd: &Tensor,
+    k_bhtd: &Tensor,
+    cos_half: &Tensor,
+    sin_half: &Tensor,
+) -> Result<(Tensor, Tensor)> {
+    let q_dtype = q_bhtd.dtype();
+    let k_dtype = k_bhtd.dtype();
+    let q_f32 = q_bhtd.to_dtype(DType::F32)?.contiguous()?;
+    let k_f32 = k_bhtd.to_dtype(DType::F32)?.contiguous()?;
+    let cos_c = cos_half.to_dtype(DType::F32)?.contiguous()?;
+    let sin_c = sin_half.to_dtype(DType::F32)?.contiguous()?;
+    let q_out = candle_nn::rotary_emb::rope(&q_f32, &cos_c, &sin_c)?.to_dtype(q_dtype)?;
+    let k_out = candle_nn::rotary_emb::rope(&k_f32, &cos_c, &sin_c)?.to_dtype(k_dtype)?;
+    Ok((q_out, k_out))
+}
+
 /// Applies rotary position embeddings to query and key tensors using `rotate_half`.
 ///
 /// Expected shapes:
