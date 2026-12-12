@@ -4,6 +4,22 @@ A pure-Rust port of [MiniMind](https://github.com/jingyaogong/minimind) (Apache-
 
 See [`ISSUES.md`](ISSUES.md) for the list of upstream issues addressed by design (sorted-dispatch MoE, straight-through top-1 router gradients, full-sequence SFT label masking before truncation, incremental `<tool_call>` SSE parsing, explicit device/dtype logging, chunked post-training logprobs, and non-duplicating checkpoints).
 
+## Status (what is verified, what is not)
+
+Verified on Windows 11, CPU only (i9-14900HX), `cargo test --workspace`: 67 tests passing, `clippy -D warnings` and `fmt` clean.
+
+- **Numerical parity with the original PyTorch code**: golden fixtures (dense, MoE top-1, MoE top-2, YaRN) match logits to 1e-4, loss to 1e-5, KV-cache decoding and greedy generation exactly (`crates/rustral-model/tests/parity.rs`; fixtures are produced by `tools/gen_fixtures.py` from the original repo).
+- **Upstream checkpoint compatibility**: a full-size (63.9M-parameter, default config) checkpoint saved as a `.pth` by the original code converts with `rustral convert --from-pth` and the Rust forward pass matches PyTorch logits to ~5e-6 (see `tools/gen_pth_compat.py`, `crates/rustral-model/examples/logits.rs`). Not yet tried on the published pretrained MiniMind weights.
+- **Chat template + tokenizer**: byte-exact against `transformers` for plain, system, multi-turn, reasoning, tool-call and generation-prompt cases.
+- **Trainers**: overfit, exact resume, NaN-guard, LoRA identity/merge, DPO (ln 2 at init), distillation, GRPO/CISPO (toy task) tests.
+- **Measured CPU speed** (see `BENCHMARKS.md`): prefill ~1.4x and KV-cache decode ~1.13x faster than the first working version.
+
+Not verified / known limits:
+- **CUDA and Metal are compiled behind cargo features but have never been built or run** (no CUDA toolkit on the dev machine). Until they are, training is CPU-only: a 5M-parameter model trains at ~1.3k tokens/s, so a real 64M MiniMind pretraining run is impractical on CPU.
+- MKL builds but could not run on the dev machine (missing Intel runtime DLL).
+- GRPO ships rule-based rewards only; neural reward models are not ported.
+- No real-scale training run has been done, so there are no quality numbers (loss/perplexity vs the original) yet.
+
 ## Workspace Crates
 
 | Crate | Purpose |
