@@ -5,6 +5,7 @@
 #![warn(missing_docs)]
 
 pub mod batch;
+pub mod dpo;
 pub mod error;
 pub mod jsonl;
 pub mod loader;
@@ -14,10 +15,13 @@ pub mod sft;
 pub mod sft_chat;
 pub mod stats;
 
-pub use batch::{Batch, Collator, Sample};
+pub use batch::{
+    Batch, Collator, DpoBatch, DpoSample, PromptBatch, PromptSample, Sample, TrainBatch,
+};
+pub use dpo::{DpoConfig, DpoDataset, PromptConfig, PromptDataset};
 pub use error::{DataError, Result};
 pub use jsonl::JsonlIndex;
-pub use loader::{PretrainLoader, SftLoader};
+pub use loader::{DpoLoader, PretrainLoader, PromptLoader, SftLoader};
 pub use pretrain::PretrainDataset;
 pub use sampler::EpochSampler;
 pub use sft::{

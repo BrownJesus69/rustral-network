@@ -2,6 +2,7 @@
 
 use rustral_data::{
     Batch, Collator, EpochSampler, PretrainDataset, PretrainLoader, Sample, SftDataset, SftLoader,
+    TrainBatch,
 };
 
 use crate::error::{Result, TrainError};
@@ -34,7 +35,84 @@ pub trait BatchSource {
     ) -> Result<Box<dyn EpochBatchIter + '_>>;
 }
 
-fn build_sampler(
+/// Iterator over unified [`TrainBatch`] micro-batches within a single epoch.
+pub trait EpochTrainBatchIter {
+    /// Returns the next unified micro-batch, or `None` when the epoch is exhausted.
+    fn next_batch(&mut self) -> Option<Result<TrainBatch>>;
+
+    /// Exact sample cursor within the current epoch permutation (for deterministic resume).
+    fn sampler_position(&self) -> usize;
+}
+
+/// Unified source of [`TrainBatch`] micro-batches shared across all trainers in [`crate::TrainLoop`].
+pub trait TrainBatchSource {
+    /// Estimated or exact number of micro-batches in one full epoch.
+    fn micro_batches_per_epoch(&self) -> usize;
+
+    /// Maximum sequence length emitted by this source.
+    fn max_seq_len(&self) -> usize;
+
+    /// Micro-batch size (number of sequences or preference pairs per batch).
+    fn batch_size(&self) -> usize;
+
+    /// Opens an iterator for `epoch`, resuming at `sampler_position`.
+    fn open_epoch(
+        &self,
+        epoch: u64,
+        sampler_position: usize,
+    ) -> Result<Box<dyn EpochTrainBatchIter + '_>>;
+}
+
+/// Adapter lifting any causal-LM [`BatchSource`] into a [`TrainBatchSource`].
+pub struct LmBatchSourceAdapter<'a> {
+    inner: &'a dyn BatchSource,
+}
+
+impl<'a> LmBatchSourceAdapter<'a> {
+    /// Wraps an existing [`BatchSource`] so it yields [`TrainBatch::Lm`].
+    pub fn new(inner: &'a dyn BatchSource) -> Self {
+        Self { inner }
+    }
+}
+
+struct LmEpochIterAdapter<'a> {
+    inner: Box<dyn EpochBatchIter + 'a>,
+}
+
+impl EpochTrainBatchIter for LmEpochIterAdapter<'_> {
+    fn next_batch(&mut self) -> Option<Result<TrainBatch>> {
+        self.inner.next_batch().map(|res| res.map(TrainBatch::from))
+    }
+
+    fn sampler_position(&self) -> usize {
+        self.inner.sampler_position()
+    }
+}
+
+impl TrainBatchSource for LmBatchSourceAdapter<'_> {
+    fn micro_batches_per_epoch(&self) -> usize {
+        self.inner.micro_batches_per_epoch()
+    }
+
+    fn max_seq_len(&self) -> usize {
+        self.inner.max_seq_len()
+    }
+
+    fn batch_size(&self) -> usize {
+        self.inner.batch_size()
+    }
+
+    fn open_epoch(
+        &self,
+        epoch: u64,
+        sampler_position: usize,
+    ) -> Result<Box<dyn EpochTrainBatchIter + '_>> {
+        let iter = self.inner.open_epoch(epoch, sampler_position)?;
+        Ok(Box::new(LmEpochIterAdapter { inner: iter }))
+    }
+}
+
+pub(crate) fn build_sampler(
     dataset_len: usize,
     batch_size: usize,
     seed: u64,
@@ -51,7 +129,7 @@ fn build_sampler(
     Ok(sampler)
 }
 
-fn batches_count(dataset_len: usize, batch_size: usize, drop_last: bool) -> usize {
+pub(crate) fn batches_count(dataset_len: usize, batch_size: usize, drop_last: bool) -> usize {
     if batch_size == 0 {
         return 0;
     }
