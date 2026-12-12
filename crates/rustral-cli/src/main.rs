@@ -2,6 +2,8 @@
 
 #![forbid(unsafe_code)]
 
+mod posttrain;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -18,6 +20,10 @@ use rustral_train::{
 use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
+use crate::posttrain::{
+    run_distill_cmd, run_dpo_cmd, run_grpo_cmd, DistillTrainArgs, DpoTrainArgs, GrpoTrainArgs,
+};
+
 #[derive(Debug, Parser)]
 #[command(
     name = "rustral",
@@ -31,7 +37,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum TopCommand {
-    /// Train a Rustral model (`pretrain`, `sft`, or `lora`).
+    /// Train a Rustral model (`pretrain`, `sft`, `lora`, `dpo`, `distill`, or `grpo`).
     Train {
         #[command(subcommand)]
         mode: Box<TrainSubcommand>,
@@ -51,6 +57,12 @@ enum TrainSubcommand {
     Sft(TrainArgs),
     /// Frozen-base LoRA fine-tuning over conversation JSONL data.
     Lora(LoraTrainArgs),
+    /// Direct Preference Optimization over chosen/rejected conversation pairs.
+    Dpo(DpoTrainArgs),
+    /// White-box knowledge distillation from a frozen teacher model.
+    Distill(DistillTrainArgs),
+    /// Group Relative Policy Optimization (GRPO / CISPO) with rule-based rewards.
+    Grpo(GrpoTrainArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -85,7 +97,7 @@ struct LoraTrainArgs {
 }
 
 #[derive(Debug, Args)]
-struct TrainArgs {
+pub(crate) struct TrainArgs {
     /// Input JSONL dataset path.
     #[arg(long)]
     data: PathBuf,
@@ -181,6 +193,9 @@ fn main() -> Result<()> {
                 let lora_cfg = LoraConfig::new(args.lora_rank, args.lora_alpha);
                 run_train(TrainMode::Lora, args.common, Some(lora_cfg))
             }
+            TrainSubcommand::Dpo(args) => run_dpo_cmd(args),
+            TrainSubcommand::Distill(args) => run_distill_cmd(args),
+            TrainSubcommand::Grpo(args) => run_grpo_cmd(args),
         },
         TopCommand::Lora { action } => match action {
             LoraSubcommand::Merge(args) => run_lora_merge(args),
@@ -196,7 +211,7 @@ fn init_tracing() {
         .try_init();
 }
 
-fn load_tokenizer(path: &Path) -> Result<Arc<RustralTokenizer>> {
+pub(crate) fn load_tokenizer(path: &Path) -> Result<Arc<RustralTokenizer>> {
     let tok = if path.is_dir() {
         RustralTokenizer::from_dir(path)
             .with_context(|| format!("failed to load tokenizer from dir {}", path.display()))?
@@ -207,7 +222,7 @@ fn load_tokenizer(path: &Path) -> Result<Arc<RustralTokenizer>> {
     Ok(Arc::new(tok))
 }
 
-fn build_train_config(
+pub(crate) fn build_train_config(
     mode: TrainMode,
     args: &TrainArgs,
     lora_config: Option<LoraConfig>,
@@ -308,10 +323,7 @@ fn build_train_config(
     })
 }
 
-fn run_train(mode: TrainMode, args: TrainArgs, lora_config: Option<LoraConfig>) -> Result<()> {
-    let tokenizer = load_tokenizer(&args.tokenizer)?;
-    let config = build_train_config(mode, &args, lora_config, tokenizer.vocab_size())?;
-
+pub(crate) fn install_cancel_handler() -> Arc<AtomicBool> {
     let cancel = Arc::new(AtomicBool::new(false));
     let cancel_signal = Arc::clone(&cancel);
     if let Err(err) = ctrlc::set_handler(move || {
@@ -322,9 +334,14 @@ fn run_train(mode: TrainMode, args: TrainArgs, lora_config: Option<LoraConfig>) 
     }) {
         warn!("could not install Ctrl-C handler: {err}");
     }
+    cancel
+}
 
+fn run_train(mode: TrainMode, args: TrainArgs, lora_config: Option<LoraConfig>) -> Result<()> {
+    let tokenizer = load_tokenizer(&args.tokenizer)?;
+    let config = build_train_config(mode, &args, lora_config, tokenizer.vocab_size())?;
     let mut hooks = TrainHooks {
-        cancel: Some(cancel),
+        cancel: Some(install_cancel_handler()),
         loss_hook: None,
     };
 
@@ -345,6 +362,9 @@ fn run_train(mode: TrainMode, args: TrainArgs, lora_config: Option<LoraConfig>) 
                 .with_context(|| format!("failed to open SFT data {}", args.data.display()))?;
             let source = SftBatchSource::new(&ds, config.batch_size, config.seed, true, false)?;
             TrainLoop::run(&config, &source, &mut hooks)?
+        }
+        TrainMode::Dpo | TrainMode::Distill | TrainMode::Grpo => {
+            unreachable!("post-training modes dispatch through posttrain.rs")
         }
     };
 

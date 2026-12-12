@@ -18,6 +18,12 @@ pub enum TrainMode {
     Sft,
     /// Frozen-base Low-Rank Adaptation fine-tuning over conversation JSONL.
     Lora,
+    /// Direct Preference Optimization over chosen/rejected conversation pairs.
+    Dpo,
+    /// White-box knowledge distillation from a frozen teacher model.
+    Distill,
+    /// Group Relative Policy Optimization (GRPO / CISPO) with rule-based or custom rewards.
+    Grpo,
 }
 
 impl TrainMode {
@@ -27,6 +33,9 @@ impl TrainMode {
             Self::Pretrain => "pretrain",
             Self::Sft => "full_sft",
             Self::Lora => "lora",
+            Self::Dpo => "dpo",
+            Self::Distill => "full_dist",
+            Self::Grpo => "grpo",
         }
     }
 
@@ -36,6 +45,9 @@ impl TrainMode {
             Self::Pretrain => 5e-4,
             Self::Sft => 1e-5,
             Self::Lora => 1e-4,
+            Self::Dpo => 4e-8,
+            Self::Distill => 5e-6,
+            Self::Grpo => 3e-7,
         }
     }
 
@@ -45,6 +57,9 @@ impl TrainMode {
             Self::Pretrain => 32,
             Self::Sft => 16,
             Self::Lora => 32,
+            Self::Dpo => 4,
+            Self::Distill => 32,
+            Self::Grpo => 2,
         }
     }
 
@@ -52,8 +67,7 @@ impl TrainMode {
     pub fn default_accum_steps(self) -> usize {
         match self {
             Self::Pretrain => 8,
-            Self::Sft => 1,
-            Self::Lora => 1,
+            Self::Sft | Self::Lora | Self::Dpo | Self::Distill | Self::Grpo => 1,
         }
     }
 
@@ -63,6 +77,9 @@ impl TrainMode {
             Self::Pretrain => 2,
             Self::Sft => 2,
             Self::Lora => 10,
+            Self::Dpo => 1,
+            Self::Distill => 6,
+            Self::Grpo => 1,
         }
     }
 
@@ -72,6 +89,9 @@ impl TrainMode {
             Self::Pretrain => 340,
             Self::Sft => 768,
             Self::Lora => 340,
+            Self::Dpo => 1024,
+            Self::Distill => 340,
+            Self::Grpo => 768,
         }
     }
 }
@@ -82,6 +102,9 @@ impl fmt::Display for TrainMode {
             Self::Pretrain => write!(f, "pretrain"),
             Self::Sft => write!(f, "sft"),
             Self::Lora => write!(f, "lora"),
+            Self::Dpo => write!(f, "dpo"),
+            Self::Distill => write!(f, "distill"),
+            Self::Grpo => write!(f, "grpo"),
         }
     }
 }

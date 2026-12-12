@@ -108,7 +108,11 @@ pub(crate) fn build_model_and_varmap(
     device: &Device,
 ) -> Result<(RustralModel, VarMap)> {
     match config.mode {
-        TrainMode::Pretrain | TrainMode::Sft => {
+        TrainMode::Pretrain
+        | TrainMode::Sft
+        | TrainMode::Dpo
+        | TrainMode::Distill
+        | TrainMode::Grpo => {
             let varmap = VarMap::new();
             let vb = VarBuilder::from_varmap(&varmap, dtype, device);
             let model = RustralModel::new(model_cfg, vb)?;
@@ -167,4 +171,55 @@ pub(crate) fn count_varmap_elems(varmap: &VarMap) -> Result<usize> {
         .lock()
         .map_err(|_| TrainError::LockPoisoned("VarMap"))?;
     Ok(data.values().map(|v| v.elem_count()).sum())
+}
+
+/// Builds a frozen (non-differentiable, no-`Var`) [`RustralModel`] on `device` in `dtype`.
+///
+/// Weights are loaded from `weight_path` when provided; otherwise detached clones are copied from
+/// `clone_from` when provided (useful when initializing a DPO/GRPO reference model identical to a
+/// freshly seeded policy); otherwise deterministic seeded weights are generated using `seed`.
+pub fn build_frozen_model(
+    model_cfg: &RustralConfig,
+    weight_path: Option<&Path>,
+    clone_from: Option<&VarMap>,
+    seed: u64,
+    dtype: DType,
+    device: &Device,
+) -> Result<RustralModel> {
+    let frozen_tensors: HashMap<String, Tensor> = if let Some(path) = weight_path {
+        let loaded = candle_core::safetensors::load(path, device)?;
+        let mut cast = HashMap::with_capacity(loaded.len());
+        for (k, v) in loaded {
+            cast.insert(k, v.to_dtype(dtype)?.detach());
+        }
+        cast
+    } else if let Some(varmap) = clone_from {
+        let data = varmap
+            .data()
+            .lock()
+            .map_err(|_| TrainError::LockPoisoned("VarMap"))?;
+        let mut cloned = HashMap::with_capacity(data.len());
+        for (k, v) in data.iter() {
+            cloned.insert(
+                k.clone(),
+                v.as_tensor().to_device(device)?.to_dtype(dtype)?.detach(),
+            );
+        }
+        cloned
+    } else {
+        let init_map = VarMap::new();
+        let init_vb = VarBuilder::from_varmap(&init_map, dtype, device);
+        let _init_model = RustralModel::new(model_cfg, init_vb)?;
+        reseed_varmap(&init_map, seed)?;
+        let data = init_map
+            .data()
+            .lock()
+            .map_err(|_| TrainError::LockPoisoned("init VarMap"))?;
+        data.iter()
+            .map(|(k, v)| (k.clone(), v.as_tensor().detach()))
+            .collect()
+    };
+
+    let vb = VarBuilder::from_tensors(frozen_tensors, dtype, device);
+    Ok(RustralModel::new(model_cfg, vb)?)
 }

@@ -7,7 +7,8 @@ use candle_nn::{embedding, linear_no_bias, Embedding, Linear, VarBuilder};
 
 use crate::attention::{Attention, KvCache};
 use crate::config::RustralConfig;
-use crate::error::{ModelError, Result};
+use crate::error::Result;
+use crate::hidden::HiddenOutput;
 use crate::lora::{LoraConfig, LoraLinear};
 use crate::mlp::Mlp;
 use crate::norm::RmsNorm;
@@ -25,7 +26,7 @@ pub struct ModelOutput {
 }
 
 #[derive(Debug, Clone)]
-struct DecoderLayer {
+pub(crate) struct DecoderLayer {
     self_attn: Attention,
     input_layernorm: RmsNorm,
     post_attention_layernorm: RmsNorm,
@@ -54,7 +55,7 @@ impl DecoderLayer {
         })
     }
 
-    fn forward(
+    pub(crate) fn forward(
         &self,
         hidden_states: &Tensor,
         cos: &Tensor,
@@ -89,14 +90,14 @@ impl DecoderLayer {
 /// - `lm_head.weight` (reuses `model.embed_tokens.weight` when `tie_word_embeddings` is `true`)
 #[derive(Debug, Clone)]
 pub struct RustralModel {
-    config: RustralConfig,
-    embed_tokens: Embedding,
-    layers: Vec<DecoderLayer>,
-    norm: RmsNorm,
-    lm_head: Linear,
-    freqs_cos: Tensor,
-    freqs_sin: Tensor,
-    device: Device,
+    pub(crate) config: RustralConfig,
+    pub(crate) embed_tokens: Embedding,
+    pub(crate) layers: Vec<DecoderLayer>,
+    pub(crate) norm: RmsNorm,
+    pub(crate) lm_head: Linear,
+    pub(crate) freqs_cos: Tensor,
+    pub(crate) freqs_sin: Tensor,
+    pub(crate) device: Device,
 }
 
 impl RustralModel {
@@ -233,71 +234,14 @@ impl RustralModel {
         logits_to_keep: usize,
     ) -> Result<ModelOutput> {
         let (_bsz, seq_len) = input_ids.dims2()?;
-        if seq_len == 0 {
-            return Err(ModelError::InvalidInput(
-                "input_ids sequence length must be > 0".to_string(),
-            ));
-        }
-
-        let start_pos = if let Some(ref kv) = cache {
-            if kv.num_layers() != self.layers.len() {
-                return Err(ModelError::InvalidInput(format!(
-                    "KvCache has {} layers, but model has {} layers",
-                    kv.num_layers(),
-                    self.layers.len()
-                )));
-            }
-            kv.seq_len()?
-        } else {
-            0
-        };
-
-        if start_pos + seq_len > self.config.max_position_embeddings {
-            return Err(ModelError::InvalidInput(format!(
-                "sequence positions {}..{} exceed max_position_embeddings ({})",
-                start_pos,
-                start_pos + seq_len,
-                self.config.max_position_embeddings
-            )));
-        }
-
-        let cos = self.freqs_cos.narrow(0, start_pos, seq_len)?;
-        let sin = self.freqs_sin.narrow(0, start_pos, seq_len)?;
-
-        let mut hidden = self.embed_tokens.forward(input_ids)?;
-        let mut aux_loss = Tensor::zeros((), DType::F32, &self.device)?;
-
-        match cache {
-            Some(kv) => {
-                for (layer, slot) in self.layers.iter().zip(kv.layers_mut().iter_mut()) {
-                    let (next_hidden, layer_aux) =
-                        layer.forward(&hidden, &cos, &sin, Some(slot), attention_mask, train)?;
-                    hidden = next_hidden;
-                    if self.config.use_moe && train && self.config.router_aux_loss_coef > 0.0 {
-                        aux_loss = (aux_loss + layer_aux)?;
-                    }
-                }
-            }
-            None => {
-                for layer in &self.layers {
-                    let (next_hidden, layer_aux) =
-                        layer.forward(&hidden, &cos, &sin, None, attention_mask, train)?;
-                    hidden = next_hidden;
-                    if self.config.use_moe && train && self.config.router_aux_loss_coef > 0.0 {
-                        aux_loss = (aux_loss + layer_aux)?;
-                    }
-                }
-            }
-        }
-
-        let hidden = self.norm.forward(&hidden)?;
+        let HiddenOutput { hidden, aux_loss } =
+            self.forward_hidden(input_ids, attention_mask, cache, train)?;
         let logits_input = if logits_to_keep == 0 || logits_to_keep >= seq_len {
             hidden.clone()
         } else {
             hidden.narrow(1, seq_len - logits_to_keep, logits_to_keep)?
         };
         let logits = self.lm_head.forward(&logits_input)?;
-
         Ok(ModelOutput {
             logits,
             aux_loss,

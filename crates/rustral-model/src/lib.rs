@@ -11,6 +11,7 @@ pub mod attention;
 pub mod config;
 pub mod error;
 pub mod generate;
+pub mod hidden;
 pub mod lora;
 pub mod loss;
 pub mod mlp;
@@ -22,6 +23,7 @@ pub use attention::{repeat_kv, Attention, KvCache};
 pub use config::{default_intermediate_size, RopeScaling, RustralConfig};
 pub use error::{ModelError, Result};
 pub use generate::{generate, GenerationConfig};
+pub use hidden::HiddenOutput;
 pub use lora::{
     apply_lora, load_lora, merge_lora, merge_lora_files, save_lora, LoraAdapter, LoraConfig,
     LoraLinear,

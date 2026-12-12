@@ -1,30 +1,77 @@
-//! Unified training loop shared by `pretrain`, `sft`, and `lora` trainers.
+//! Unified training loop shared by `pretrain`, `sft`, `lora`, `dpo`, `distill`, and `grpo`.
 
 use std::sync::atomic::Ordering;
 
-use candle_core::DType;
-use rustral_model::causal_lm_loss;
+use candle_core::{DType, Device};
+use rustral_data::TrainBatch;
+use rustral_model::{causal_lm_loss, RustralModel};
 use tracing::{info, warn};
 
-use crate::batch_source::BatchSource;
+use crate::batch_source::{BatchSource, LmBatchSourceAdapter, TrainBatchSource};
 use crate::checkpoint::{
     load_resume_state, resolve_output_dirs, restore_checkpoint, save_checkpoint, ResumeState,
 };
-use crate::config::{TrainConfig, TrainHooks, TrainReport, TrainState};
+use crate::config::{StepLoss, StepObjective, TrainConfig, TrainHooks, TrainReport, TrainState};
 use crate::device::resolve_device;
 use crate::error::{Result, TrainError};
 use crate::init::{build_model_and_varmap, count_varmap_elems, resolve_resume_dir};
 use crate::optim::{get_lr, AdamW, AdamWConfig, GradAccumulator};
 use crate::summary::{compute_param_counts, RunSummary, ThroughputMonitor};
 
-/// Shared trainer executing pretrain, SFT, and LoRA through a single gradient/optimizer path.
+/// Default causal language modeling objective used by `pretrain`, `sft`, and `lora`.
+struct CausalLmObjective;
+
+impl StepObjective for CausalLmObjective {
+    fn compute_loss(
+        &mut self,
+        model: &RustralModel,
+        batch: &TrainBatch,
+        device: &Device,
+        _next_step: usize,
+    ) -> Result<StepLoss> {
+        let TrainBatch::Lm(lm_batch) = batch else {
+            return Err(TrainError::InvalidConfig(
+                "CausalLmObjective requires TrainBatch::Lm".to_string(),
+            ));
+        };
+        let (bsz, seq_len) = lm_batch.dims()?;
+        let input_ids = lm_batch.input_ids.to_device(device)?;
+        let labels = lm_batch.labels.to_device(device)?;
+        let out = model.forward(&input_ids, None, None, true)?;
+        let lm_loss = causal_lm_loss(&out.logits, &labels)?;
+        let aux_val = out.aux_loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
+        let total = (lm_loss + &out.aux_loss)?;
+        Ok(StepLoss {
+            loss: total,
+            aux_loss: aux_val,
+            num_tokens: bsz * seq_len,
+            metrics: Vec::new(),
+        })
+    }
+}
+
+/// Shared trainer executing all training modes through a single gradient/optimizer path.
 pub struct TrainLoop;
 
 impl TrainLoop {
-    /// Builds model/optimizer state and executes training over `source`.
+    /// Builds model/optimizer state and executes causal-LM training (`pretrain`, `sft`, `lora`).
     pub fn run(
         config: &TrainConfig,
         source: &dyn BatchSource,
+        hooks: &mut TrainHooks,
+    ) -> Result<(TrainReport, TrainState)> {
+        let adapter = LmBatchSourceAdapter::new(source);
+        let mut objective = CausalLmObjective;
+        Self::run_objective(config, &adapter, &mut objective, hooks)
+    }
+
+    /// Builds model/optimizer state and executes training for any [`StepObjective`] over a
+    /// [`TrainBatchSource`] through the single gradient accumulation, clipping, NaN-guard,
+    /// optimizer step, and checkpointing code path.
+    pub fn run_objective(
+        config: &TrainConfig,
+        source: &dyn TrainBatchSource,
+        objective: &mut dyn StepObjective,
         hooks: &mut TrainHooks,
     ) -> Result<(TrainReport, TrainState)> {
         config.validate()?;
@@ -95,6 +142,8 @@ impl TrainLoop {
                 (0usize, 0u64, 0usize, 0usize, 0usize)
             };
 
+        objective.on_init(&model, &trainable_varmap, resolved.dtype, &resolved.device)?;
+
         let opt_per_epoch = source
             .micro_batches_per_epoch()
             .div_ceil(config.accum_steps)
@@ -149,22 +198,21 @@ impl TrainLoop {
 
                 if let Some(batch_res) = next_item {
                     let batch = batch_res?;
-                    let (bsz, seq_len) = batch.dims()?;
-                    window_tokens += bsz * seq_len;
-                    let input_ids = batch.input_ids.to_device(&resolved.device)?;
-                    let labels = batch.labels.to_device(&resolved.device)?;
-
-                    let out = model.forward(&input_ids, None, None, true)?;
-                    let lm_loss = causal_lm_loss(&out.logits, &labels)?;
-                    let mut total_loss = (lm_loss + &out.aux_loss)?;
+                    let step_out = objective.compute_loss(
+                        &model,
+                        &batch,
+                        &resolved.device,
+                        global_step + 1,
+                    )?;
+                    window_tokens += step_out.num_tokens;
+                    let mut total_loss = step_out.loss;
                     if let Some(hook) = hooks.loss_hook.as_mut() {
                         total_loss = hook(global_step + 1, total_loss)?;
                     }
 
                     let loss_val = total_loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
-                    let aux_val = out.aux_loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
                     window_loss_sum += loss_val as f64;
-                    window_aux_sum += aux_val as f64;
+                    window_aux_sum += step_out.aux_loss as f64;
                     micro_in_window += 1;
 
                     if !loss_val.is_finite() {
@@ -207,6 +255,7 @@ impl TrainLoop {
                     } else {
                         optimizer.set_lr(lr);
                         optimizer.step_grads(&grad_acc.take())?;
+                        objective.on_optimizer_step(&model, global_step)?;
                         consec_skips = 0;
                         if initial_loss.is_none() {
                             initial_loss = Some(avg_loss);
