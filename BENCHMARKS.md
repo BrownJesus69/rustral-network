@@ -226,3 +226,17 @@ The separately synchronized per-op forward capture at step 2 totals **69.52 ms**
 The ignored test is the explicitly invoked manual `swiglu_gpu_timing` performance measurement; all correctness tests ran. Local raw outputs: `target/08b-final-cpu-{fmt,clippy,build,test}.log` and `target/08b-final-cuda-test.log`. An existing device-resolution test that assumed CUDA was absent was corrected to check actual accelerator availability; no correctness test was disabled.
 
 Detailed per-step evidence and implementation notes: `plans/out/08b-progress.md`.
+
+## Independent re-run and upstream comparison (2026-12-12)
+
+Re-run on the merged `main` binary, 64M model, seq 340, bf16, `--attn-chunk 128`, 40 steps, logged tok/s at step 40 (single run each, laptop-GPU noise about 5-10%):
+
+| Batch | Fused off | Fused on | Fused on + `--grad-checkpoint` | Fused off + `--grad-checkpoint` |
+| --- | --- | --- | --- | --- |
+| 8 | 15.0k | 24.5k | n/a | n/a |
+| 16 | 17.6k | 30.3k | n/a | n/a |
+| 24 | 2.4k (VRAM cliff) | 32.0k (34.1k in an earlier run) | 26.2k | 14.1k |
+
+Losses at matching steps agree to about three decimals between fused and unfused runs, and no steps were skipped.
+
+**Upstream comparison (estimate only).** Upstream MiniMind reports about 1.21 h per epoch of `pretrain_t2t_mini` (1.2 GB JSONL) for the 64M model on one RTX 3090. Assuming 3-4.5 bytes per token with the 6400-token vocabulary (about 0.27-0.4B tokens), that is roughly 55-90k tok/s. Rustral's 32-34k tok/s on a laptop RTX 4080 is probably about 0.5-0.8x of that after hardware adjustment. The sequence length, dataset and GPU differ, and no PyTorch GPU run was made here, so this is not a measured result.
