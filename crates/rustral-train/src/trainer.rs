@@ -2,53 +2,21 @@
 
 use std::sync::atomic::Ordering;
 
-use candle_core::{DType, Device};
-use rustral_data::TrainBatch;
-use rustral_model::{causal_lm_loss, RustralModel};
+use candle_core::DType;
 use tracing::{info, warn};
 
 use crate::batch_source::{BatchSource, LmBatchSourceAdapter, TrainBatchSource};
-use crate::checkpoint::{
-    load_resume_state, resolve_output_dirs, restore_checkpoint, save_checkpoint, ResumeState,
+use crate::causal_lm::CausalLmObjective;
+use crate::checkpoint::save_step_checkpoint;
+use crate::config::{
+    StepObjective, TrainConfig, TrainHooks, TrainReport, TrainRuntimeOptions, TrainState,
 };
-use crate::config::{StepLoss, StepObjective, TrainConfig, TrainHooks, TrainReport, TrainState};
-use crate::device::resolve_device;
+use crate::device::log_device_memory;
 use crate::error::{Result, TrainError};
-use crate::init::{build_model_and_varmap, count_varmap_elems, resolve_resume_dir};
-use crate::optim::{get_lr, AdamW, AdamWConfig, GradAccumulator};
-use crate::summary::{compute_param_counts, RunSummary, ThroughputMonitor};
-
-/// Default causal language modeling objective used by `pretrain`, `sft`, and `lora`.
-struct CausalLmObjective;
-
-impl StepObjective for CausalLmObjective {
-    fn compute_loss(
-        &mut self,
-        model: &RustralModel,
-        batch: &TrainBatch,
-        device: &Device,
-        _next_step: usize,
-    ) -> Result<StepLoss> {
-        let TrainBatch::Lm(lm_batch) = batch else {
-            return Err(TrainError::InvalidConfig(
-                "CausalLmObjective requires TrainBatch::Lm".to_string(),
-            ));
-        };
-        let (bsz, seq_len) = lm_batch.dims()?;
-        let input_ids = lm_batch.input_ids.to_device(device)?;
-        let labels = lm_batch.labels.to_device(device)?;
-        let out = model.forward(&input_ids, None, None, true)?;
-        let lm_loss = causal_lm_loss(&out.logits, &labels)?;
-        let aux_val = out.aux_loss.to_dtype(DType::F32)?.to_scalar::<f32>()?;
-        let total = (lm_loss + &out.aux_loss)?;
-        Ok(StepLoss {
-            loss: total,
-            aux_loss: aux_val,
-            num_tokens: bsz * seq_len,
-            metrics: Vec::new(),
-        })
-    }
-}
+use crate::init::{bootstrap_training, BootstrapState};
+use crate::optim::{get_lr, GradAccumulator};
+use crate::profiler::{StepPhaseTimings, TrainProfiler};
+use crate::summary::ThroughputMonitor;
 
 /// Shared trainer executing all training modes through a single gradient/optimizer path.
 pub struct TrainLoop;
@@ -60,9 +28,19 @@ impl TrainLoop {
         source: &dyn BatchSource,
         hooks: &mut TrainHooks,
     ) -> Result<(TrainReport, TrainState)> {
+        Self::run_with_options(config, source, hooks, &TrainRuntimeOptions::default())
+    }
+
+    /// Executes causal-LM training with additional [`TrainRuntimeOptions`] (e.g. `--profile`).
+    pub fn run_with_options(
+        config: &TrainConfig,
+        source: &dyn BatchSource,
+        hooks: &mut TrainHooks,
+        options: &TrainRuntimeOptions,
+    ) -> Result<(TrainReport, TrainState)> {
         let adapter = LmBatchSourceAdapter::new(source);
         let mut objective = CausalLmObjective;
-        Self::run_objective(config, &adapter, &mut objective, hooks)
+        Self::run_objective_with_options(config, &adapter, &mut objective, hooks, options)
     }
 
     /// Builds model/optimizer state and executes training for any [`StepObjective`] over a
@@ -74,100 +52,45 @@ impl TrainLoop {
         objective: &mut dyn StepObjective,
         hooks: &mut TrainHooks,
     ) -> Result<(TrainReport, TrainState)> {
-        config.validate()?;
-        let resolved = resolve_device(config.device, config.dtype)?;
-        if !resolved.device.is_cpu() {
-            resolved.device.set_seed(config.seed)?;
-        }
-
-        let (_, ckpt_dir) = resolve_output_dirs(&config.out_dir, config.checkpoints_dir.as_deref());
-        let resume_dir = resolve_resume_dir(config.resume.as_ref(), &ckpt_dir, &config.run_name)?;
-        let resume_meta = match &resume_dir {
-            Some(dir) => Some(load_resume_state(dir)?),
-            None => None,
-        };
-
-        let model_cfg = resume_meta
-            .as_ref()
-            .map(|s| s.model_config.clone())
-            .unwrap_or_else(|| config.model_config.clone());
-        let lora_cfg = resume_meta
-            .as_ref()
-            .and_then(|s| s.lora_config.clone())
-            .or_else(|| config.lora_config.clone());
-
-        let (model, trainable_varmap) = build_model_and_varmap(
+        Self::run_objective_with_options(
             config,
-            &model_cfg,
-            lora_cfg.as_ref(),
-            resume_dir.is_some(),
-            resolved.dtype,
-            &resolved.device,
-        )?;
+            source,
+            objective,
+            hooks,
+            &TrainRuntimeOptions::default(),
+        )
+    }
 
-        let mut optimizer = AdamW::from_varmap(
-            &trainable_varmap,
-            AdamWConfig {
-                lr: config.lr,
-                weight_decay: config.weight_decay,
-                ..AdamWConfig::default()
-            },
-        )?;
-
-        let (mut global_step, start_epoch, start_sampler_pos, mut skipped_steps, mut consec_skips) =
-            if let Some(ref dir) = resume_dir {
-                let state = restore_checkpoint(
-                    dir,
-                    &trainable_varmap,
-                    &mut optimizer,
-                    resolved.dtype,
-                    &resolved.device,
-                )?;
-                info!(
-                    "resumed from {} (epoch={}, step={}, sampler_pos={}, skipped={})",
-                    dir.display(),
-                    state.epoch,
-                    state.step,
-                    state.sampler_position,
-                    state.skipped_steps
-                );
-                (
-                    state.step,
-                    state.epoch,
-                    state.sampler_position,
-                    state.skipped_steps,
-                    state.consecutive_skipped_steps,
-                )
-            } else {
-                (0usize, 0u64, 0usize, 0usize, 0usize)
-            };
-
-        objective.on_init(&model, &trainable_varmap, resolved.dtype, &resolved.device)?;
-
-        let opt_per_epoch = source
-            .micro_batches_per_epoch()
-            .div_ceil(config.accum_steps)
-            .max(1);
-        let total_steps = config
-            .max_steps
-            .unwrap_or_else(|| opt_per_epoch.saturating_mul(config.epochs as usize))
-            .max(1);
-
-        let summary = RunSummary {
-            mode: config.mode,
-            preset: config.preset,
-            params: compute_param_counts(&model_cfg, count_varmap_elems(&trainable_varmap)?),
-            use_moe: model_cfg.use_moe,
-            tokens_per_opt_step: config.batch_size * config.accum_steps * config.max_seq_len,
+    /// Executes training for any [`StepObjective`] with additional [`TrainRuntimeOptions`].
+    pub fn run_objective_with_options(
+        config: &TrainConfig,
+        source: &dyn TrainBatchSource,
+        objective: &mut dyn StepObjective,
+        hooks: &mut TrainHooks,
+        options: &TrainRuntimeOptions,
+    ) -> Result<(TrainReport, TrainState)> {
+        let BootstrapState {
+            resolved,
+            compute_dtype,
+            use_mixed_precision,
+            model_cfg,
+            lora_cfg,
+            model,
+            trainable_varmap,
+            mut optimizer,
+            mut global_step,
+            start_epoch,
+            start_sampler_pos,
+            mut skipped_steps,
+            mut consec_skips,
             total_steps,
-            epochs: config.epochs,
-            max_seq_len: config.max_seq_len,
-            dtype: resolved.train_dtype,
-            device: resolved.device_label.clone(),
-        };
-        summary.log();
+        } = bootstrap_training(config, source.micro_batches_per_epoch(), objective, options)?;
 
-        let mut monitor = ThroughputMonitor::new();
+        let mut monitor =
+            ThroughputMonitor::new().with_batch_context(config.batch_size, config.max_seq_len);
+        let mut profiler = TrainProfiler::new(options.profile);
+        let mut logged_step1_fwd_mem = false;
+        let mut logged_step1_end_mem = false;
         let mut grad_acc = GradAccumulator::new();
         let mut loss_history = Vec::new();
         let mut initial_loss = None;
@@ -191,18 +114,36 @@ impl TrainLoop {
             let mut window_aux_sum = 0.0_f64;
             let mut window_tokens = 0usize;
             let mut window_nonfinite = false;
+            let mut step_timings = StepPhaseTimings::default();
 
             loop {
+                let t_data = profiler.start();
                 let next_item = iter.next_batch();
+                if let Some(t0) = t_data {
+                    step_timings.data_load_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                }
                 let epoch_ended = next_item.is_none();
 
                 if let Some(batch_res) = next_item {
                     let batch = batch_res?;
-                    let step_out = objective.compute_loss(
-                        &model,
+                    let cast_model = if use_mixed_precision {
+                        profiler.sync(&resolved.device)?;
+                        let t_cast = profiler.start();
+                        let casted = model.cast_for_step(compute_dtype)?;
+                        step_timings.forward_ms += profiler.finish(t_cast, &resolved.device)?;
+                        Some(casted)
+                    } else {
+                        None
+                    };
+                    let step_model = cast_model.as_ref().unwrap_or(&model);
+                    let step_out = objective.compute_loss_profiled(
+                        step_model,
                         &batch,
                         &resolved.device,
                         global_step + 1,
+                        total_steps,
+                        &mut profiler,
+                        &mut step_timings,
                     )?;
                     window_tokens += step_out.num_tokens;
                     let mut total_loss = step_out.loss;
@@ -218,9 +159,16 @@ impl TrainLoop {
                     if !loss_val.is_finite() {
                         window_nonfinite = true;
                     } else {
+                        if !logged_step1_fwd_mem {
+                            logged_step1_fwd_mem = true;
+                            log_device_memory("step1_after_fwd", &resolved.device);
+                        }
+                        profiler.sync(&resolved.device)?;
+                        let t_bwd = profiler.start();
                         let scaled = (&total_loss / (config.accum_steps as f64))?;
                         let grads = scaled.backward()?;
                         grad_acc.accumulate(optimizer.params(), &grads)?;
+                        step_timings.backward_ms += profiler.finish(t_bwd, &resolved.device)?;
                     }
                 }
 
@@ -231,7 +179,12 @@ impl TrainLoop {
                     steps_this_run += 1;
                     let avg_loss = (window_loss_sum / (micro_in_window as f64)) as f32;
                     let avg_aux = (window_aux_sum / (micro_in_window as f64)) as f32;
+
+                    profiler.sync(&resolved.device)?;
+                    let t_clip = profiler.start();
                     let grad_norm = grad_acc.clip_global_norm(config.grad_clip)?;
+                    step_timings.grad_clip_ms += profiler.finish(t_clip, &resolved.device)?;
+
                     let lr = get_lr(global_step, total_steps, config.lr, config.warmup_ratio);
 
                     if window_nonfinite || !grad_norm.is_finite() {
@@ -253,15 +206,27 @@ impl TrainLoop {
                             });
                         }
                     } else {
+                        profiler.sync(&resolved.device)?;
+                        let t_opt = profiler.start();
                         optimizer.set_lr(lr);
                         optimizer.step_grads(&grad_acc.take())?;
                         objective.on_optimizer_step(&model, global_step)?;
+                        step_timings.optim_step_ms += profiler.finish(t_opt, &resolved.device)?;
+
                         consec_skips = 0;
                         if initial_loss.is_none() {
                             initial_loss = Some(avg_loss);
                         }
                         final_loss = Some(avg_loss);
                     }
+
+                    if !logged_step1_end_mem {
+                        logged_step1_end_mem = true;
+                        log_device_memory("after_step1", &resolved.device);
+                    }
+
+                    profiler.record_step(&step_timings);
+                    step_timings = StepPhaseTimings::default();
 
                     loss_history.push(avg_loss);
                     let tp = monitor.record_step(global_step, total_steps, window_tokens);
@@ -289,33 +254,25 @@ impl TrainLoop {
                             tp.step_tok_per_sec,
                             skipped_steps
                         );
+                        profiler.log_interval(global_step);
                     }
 
                     if config.enable_checkpointing
                         && (global_step % config.save_interval == 0 || is_final)
                         && last_saved_step != Some(global_step)
                     {
-                        let ckpt_state = ResumeState {
-                            mode: config.mode,
-                            step: global_step,
-                            epoch,
-                            sampler_position: iter.sampler_position(),
-                            seed: config.seed,
-                            optimizer_step: optimizer.step_count(),
-                            skipped_steps,
-                            consecutive_skipped_steps: consec_skips,
-                            model_config: model_cfg.clone(),
-                            lora_config: lora_cfg.clone(),
-                        };
-                        let saved = save_checkpoint(
-                            &config.out_dir,
-                            config.checkpoints_dir.as_deref(),
-                            &config.run_name,
+                        let saved = save_step_checkpoint(
+                            config,
                             &model,
                             &trainable_varmap,
                             &optimizer,
-                            &ckpt_state,
-                            config.save_dtype,
+                            global_step,
+                            epoch,
+                            iter.sampler_position(),
+                            skipped_steps,
+                            consec_skips,
+                            &model_cfg,
+                            &lora_cfg,
                         )?;
                         last_saved_step = Some(global_step);
                         last_weights_path = Some(saved.weights_path);
@@ -346,27 +303,18 @@ impl TrainLoop {
         }
 
         if config.enable_checkpointing && global_step > 0 && last_saved_step != Some(global_step) {
-            let ckpt_state = ResumeState {
-                mode: config.mode,
-                step: global_step,
-                epoch: epochs_completed,
-                sampler_position: 0,
-                seed: config.seed,
-                optimizer_step: optimizer.step_count(),
-                skipped_steps,
-                consecutive_skipped_steps: consec_skips,
-                model_config: model_cfg,
-                lora_config: lora_cfg,
-            };
-            let saved = save_checkpoint(
-                &config.out_dir,
-                config.checkpoints_dir.as_deref(),
-                &config.run_name,
+            let saved = save_step_checkpoint(
+                config,
                 &model,
                 &trainable_varmap,
                 &optimizer,
-                &ckpt_state,
-                config.save_dtype,
+                global_step,
+                epochs_completed,
+                0,
+                skipped_steps,
+                consec_skips,
+                &model_cfg,
+                &lora_cfg,
             )?;
             last_weights_path = Some(saved.weights_path);
             last_resume_dir = Some(saved.resume_dir);

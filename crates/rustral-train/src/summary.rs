@@ -166,6 +166,8 @@ pub struct ThroughputMonitor {
     tokens_seen: usize,
     best_tok_per_sec: f64,
     reported_20_step: bool,
+    batch_size: Option<usize>,
+    max_seq_len: Option<usize>,
 }
 
 impl ThroughputMonitor {
@@ -179,7 +181,17 @@ impl ThroughputMonitor {
             tokens_seen: 0,
             best_tok_per_sec: 0.0,
             reported_20_step: false,
+            batch_size: None,
+            max_seq_len: None,
         }
+    }
+
+    /// Attaches current `--batch-size` and `--max-seq-len` so VRAM-cliff warnings include
+    /// actionable batch-reduction guidance.
+    pub fn with_batch_context(mut self, batch_size: usize, max_seq_len: usize) -> Self {
+        self.batch_size = Some(batch_size);
+        self.max_seq_len = Some(max_seq_len);
+        self
     }
 
     /// Records completion of an optimizer step covering `step_tokens` tokens.
@@ -214,10 +226,21 @@ impl ThroughputMonitor {
             && self.best_tok_per_sec > 0.0
             && step_tok_per_sec < 0.25 * self.best_tok_per_sec;
         if vram_cliff_detected {
-            warn!(
-                "WARNING: throughput fell to {:.1} tokens/s (< 25% of best {:.1} tokens/s) — possible VRAM cliff / swapping",
-                step_tok_per_sec, self.best_tok_per_sec
-            );
+            match (self.batch_size, self.max_seq_len) {
+                (Some(bs), Some(seq)) => {
+                    let suggested_bs = (bs / 2).max(1);
+                    warn!(
+                        "WARNING: throughput fell to {:.1} tokens/s (< 25% of best {:.1} tokens/s) — possible VRAM cliff / swapping (current --batch-size {} --max-seq-len {}; try a smaller batch such as --batch-size {} with larger --accum-steps)",
+                        step_tok_per_sec, self.best_tok_per_sec, bs, seq, suggested_bs
+                    );
+                }
+                _ => {
+                    warn!(
+                        "WARNING: throughput fell to {:.1} tokens/s (< 25% of best {:.1} tokens/s) — possible VRAM cliff / swapping; try a smaller --batch-size",
+                        step_tok_per_sec, self.best_tok_per_sec
+                    );
+                }
+            }
         }
 
         if step_tok_per_sec > self.best_tok_per_sec {

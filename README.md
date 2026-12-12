@@ -15,7 +15,7 @@ Verified on Windows 11, CPU only (i9-14900HX), `cargo test --workspace`: 67 test
 - **Measured CPU speed** (see `BENCHMARKS.md`): prefill ~1.4x and KV-cache decode ~1.13x faster than the first working version.
 
 Not verified / known limits:
-- **CUDA is verified** on one machine (RTX 4080 Laptop, CUDA 13.4, Windows): forward pass matches PyTorch to 3e-6 and training is ~28x faster than CPU on a 5M model. See [`docs/CUDA.md`](docs/CUDA.md). Training memory use is high (no activation checkpointing yet): the 64M model at seq 340 only fits batch <= 8 in 12 GB and reaches ~10-12k tokens/s, well below what PyTorch with flash-attention would do. Metal is compiled behind a feature but has never been run.
+- **CUDA is verified** on one machine (RTX 4080 Laptop, CUDA 13.4, Windows): forward pass matches PyTorch to 3e-6 and training is ~28x faster than CPU on a 5M model. See [`docs/CUDA.md`](docs/CUDA.md). The 64M model (seq 340) trains at ~15-17k tokens/s in bf16 mixed precision with chunked attention (batch 16 fits in 12 GB), roughly 1.4x faster than before the GPU work but still well below what PyTorch with flash-attention would reach: fused norm/RoPE/attention kernels with backward and activation checkpointing are not done yet (see `BENCHMARKS.md`). Metal is compiled behind a feature but has never been run.
 - MKL builds but could not run on the dev machine (missing Intel runtime DLL).
 - GRPO ships rule-based rewards only; neural reward models are not ported.
 - No real-scale training run has been done, so there are no quality numbers (loss/perplexity vs the original) yet.

@@ -15,6 +15,7 @@ use candle_nn::VarMap;
 use rustral_model::{LoraConfig, RustralConfig, RustralModel};
 use serde::{Deserialize, Serialize};
 
+use crate::config::TrainConfig;
 use crate::device::{resolve_save_dtype, TrainDType};
 use crate::error::{Result, TrainError};
 use crate::optim::AdamW;
@@ -251,4 +252,42 @@ fn replace_file(tmp: &Path, dst: &Path) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn save_step_checkpoint(
+    config: &TrainConfig,
+    model: &RustralModel,
+    trainable_varmap: &VarMap,
+    optimizer: &AdamW,
+    step: usize,
+    epoch: u64,
+    sampler_position: usize,
+    skipped_steps: usize,
+    consecutive_skipped_steps: usize,
+    model_cfg: &RustralConfig,
+    lora_cfg: &Option<LoraConfig>,
+) -> Result<SavedCheckpoint> {
+    let ckpt_state = ResumeState {
+        mode: config.mode,
+        step,
+        epoch,
+        sampler_position,
+        seed: config.seed,
+        optimizer_step: optimizer.step_count(),
+        skipped_steps,
+        consecutive_skipped_steps,
+        model_config: model_cfg.clone(),
+        lora_config: lora_cfg.clone(),
+    };
+    save_checkpoint(
+        &config.out_dir,
+        config.checkpoints_dir.as_deref(),
+        &config.run_name,
+        model,
+        trainable_varmap,
+        optimizer,
+        &ckpt_state,
+        config.save_dtype,
+    )
 }

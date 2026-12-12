@@ -11,9 +11,9 @@ use crate::lora::LoraLinear;
 /// SwiGLU feed-forward network: `down_proj(silu(gate_proj(x)) * up_proj(x))`.
 #[derive(Debug, Clone)]
 pub struct FeedForward {
-    gate_proj: LoraLinear,
-    up_proj: LoraLinear,
-    down_proj: LoraLinear,
+    pub(crate) gate_proj: LoraLinear,
+    pub(crate) up_proj: LoraLinear,
+    pub(crate) down_proj: LoraLinear,
 }
 
 impl FeedForward {
@@ -81,12 +81,12 @@ impl FeedForward {
 /// while gradients flow cleanly back into `gate.weight`.
 #[derive(Debug, Clone)]
 pub struct MoeFeedForward {
-    gate: LoraLinear,
-    experts: Vec<FeedForward>,
-    num_experts: usize,
-    num_experts_per_tok: usize,
-    norm_topk_prob: bool,
-    router_aux_loss_coef: f64,
+    pub(crate) gate: LoraLinear,
+    pub(crate) experts: Vec<FeedForward>,
+    pub(crate) num_experts: usize,
+    pub(crate) num_experts_per_tok: usize,
+    pub(crate) norm_topk_prob: bool,
+    pub(crate) router_aux_loss_coef: f64,
 }
 
 impl MoeFeedForward {

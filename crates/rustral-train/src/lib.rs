@@ -10,6 +10,7 @@
 #![deny(missing_docs)]
 
 pub mod batch_source;
+mod causal_lm;
 pub mod checkpoint;
 pub mod config;
 pub mod device;
@@ -22,6 +23,7 @@ pub mod logprob;
 pub mod optim;
 pub mod posttrain_source;
 pub mod preset;
+pub mod profiler;
 pub mod reward;
 pub mod summary;
 pub mod trainer;
@@ -36,9 +38,12 @@ pub use checkpoint::{
 };
 pub use config::{
     LossHook, ResumeSource, StepLoss, StepObjective, TrainConfig, TrainHooks, TrainReport,
-    TrainState,
+    TrainRuntimeOptions, TrainState,
 };
-pub use device::{resolve_device, resolve_save_dtype, DeviceSpec, ResolvedDevice, TrainDType};
+pub use device::{
+    log_device_memory, query_device_memory, resolve_device, resolve_save_dtype, DeviceMemoryInfo,
+    DeviceSpec, ResolvedDevice, TrainDType,
+};
 pub use distill::{
     chunked_distillation_loss, run_distill, DistillLossOutput, DistillObjective,
     DistillTrainerConfig,
@@ -60,6 +65,7 @@ pub use logprob::{
 };
 pub use optim::{get_lr, AdamW, AdamWConfig, GradAccumulator};
 pub use preset::{build_model_config, Preset, PresetDefaults, TrainMode};
+pub use profiler::{is_profile_env_enabled, StepPhaseTimings, TrainProfiler};
 pub use reward::{
     build_reward_fn, ArithmeticReward, CompositeReward, JsonValidityReward, LengthPenaltyReward,
     RewardFn, ThinkFormatReward,

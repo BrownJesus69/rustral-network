@@ -70,3 +70,68 @@ cargo bench -p rustral-model --features accelerate --bench model_bench
 
 - `cargo check -p rustral-model --features mkl` and `cargo test -p rustral-model --features mkl --no-run` **compile and link cleanly** (via `intel-mkl-src 0.8.1`, which pulls `mkl_core.lib`, `mkl_intel_lp64.lib`, `mkl_intel_thread.lib`, and the import library `libiomp5md.lib`).
 - **Could not benchmark MKL on this host:** executing the compiled Windows binary exits immediately with `0xc0000135` (`STATUS_DLL_NOT_FOUND`) because Intel's `libiomp5md.dll` OpenMP runtime DLL is not installed on this machine (no Intel oneAPI MKL installation present).
+
+---
+
+# GPU Training Benchmarks (CUDA)
+
+All GPU runs below were measured on the same machine:
+
+- **GPU:** NVIDIA GeForce RTX 4080 Laptop GPU (12 GB VRAM)
+- **Toolkit / Build:** CUDA 13.4 (`CUDA_COMPUTE_CAP=89`), Windows 11 x86_64, `cargo build --release -p rustral-cli --features cuda` via `scripts/cuda-env.bat`
+- **64M Model config:** default (`hidden_size = 768`, `num_hidden_layers = 8`, `num_attention_heads = 8`, `num_key_value_heads = 4`, `head_dim = 96`, `intermediate_size = 2432`, `vocab_size = 6400`, dense, 63.91M params), `max_seq_len = 340`, `accum_steps = 8` (default pretrain; 21,760 tokens/opt step at `batch_size = 8`), dataset `D:\Coding\_scratch\e2e\corpus.jsonl`, tokenizer `fixtures`.
+
+## Baseline Profile Breakdown (Before Optimizations)
+
+Measured with `--profile` (synchronizing CUDA around each phase; averages over steady-state steps 11–20):
+
+### Per-Phase Breakdown (8 micro-batches / optimizer step, `batch_size = 8`, `seq = 340`)
+
+| Phase | Baseline `f32` b8 (ms/step) | `f32` share | Baseline `bf16` (pure-bf16 weights) b8 (ms/step) | `bf16` share |
+| --- | ---: | ---: | ---: | ---: |
+| `data` (load + collate) | 18.13 | 0.9% | 18.23 | 1.0% |
+| `h2d` (host → GPU) | 0.50 | 0.0% | 0.55 | 0.0% |
+| `fwd` (forward) | 500.71 | 24.5% | 496.29 | 25.9% |
+| `loss` (CE loss) | 62.01 | 3.0% | 78.54 | 4.1% |
+| **`bwd` (backward + grad accum)** | **1,427.49** | **70.0%** | **1,281.15** | **67.0%** |
+| `clip` (global L2 norm + clip) | 7.25 | 0.4% | 8.53 | 0.4% |
+| `opt` (AdamW step) | 24.23 | 1.2% | 29.25 | 1.5% |
+| **Total** | **2,040.33** (~9.82k tok/s) | **100.0%** | **1,912.55** (~10.60k tok/s) | **100.0%** |
+
+### Single-Step Forward Per-Op Breakdown (`profile_ops`, step 2, 1 micro-batch, `batch_size = 8`, `seq = 340`)
+
+| Sub-block (summed across 8 layers) | Baseline `f32` b8 (ms) | `f32` share | Baseline `bf16` b8 (ms) | `bf16` share |
+| --- | ---: | ---: | ---: | ---: |
+| `embed` | 1.03 | 0.9% | 0.11 | 0.1% |
+| `norms` (`input` + `post` + `final`) | 12.43 (5.14 + 7.05 + 0.24) | 10.4% | 21.54 (9.90 + 10.52 + 1.13) | 19.4% |
+| `attn: qkv` | 7.04 | 5.9% | 3.70 | 3.3% |
+| `attn: qknorm+rope` | 22.07 | 18.5% | 27.34 | 24.6% |
+| `attn: sdpa` (scores + mask + softmax + PV) | 39.58 | 33.1% | 38.51 | 34.6% |
+| `attn: oproj` | 5.09 | 4.3% | 4.21 | 3.8% |
+| `mlp` (SwiGLU) | 28.68 | 24.0% | 14.57 | 13.1% |
+| `lm_head` | 3.51 | 2.9% | 1.34 | 1.2% |
+| **Total forward (with per-op syncs)** | **119.44** | **100.0%** | **111.32** | **100.0%** |
+
+**Dominant bottleneck:**
+1. At the step level, **`backward` dominates at 67.0–70.0%** of total step wall time (2.6–2.85x forward time), with `forward` second at 24.5–25.9% and `loss` third at 3.0–4.1%.
+2. Inside the model, **non-matmul elementwise/reduction ops dominate**: in `bf16`, while Tensor Core GEMMs (`qkv`, `oproj`, `mlp`, `lm_head`) sped up ~2x (down to 23.8 ms combined), decomposed `sdpa` (38.5 ms, 34.6%), decomposed `qknorm+rope` (27.3 ms, 24.6%), and decomposed `norms` (21.5 ms, 19.4%) grew slower due to per-op `bf16 ↔ f32` casts and account for **78.5%** of forward time — and inflate the autograd tape with dozens of `[B, H, T, T]` and `[B, T, H]` f32 intermediates that drive both backward time and the batch-16 VRAM OOM.
+
+## After optimizations (true mixed precision + query-chunked attention) - measured 2026-12-12
+
+64M model, seq 340, `--accum-steps 1`, 40 steps, steady-state tok/s from the training log (laptop GPU, so +-10% run-to-run noise):
+
+| dtype | batch | `--attn-chunk` | tok/s | notes |
+| --- | ---: | ---: | ---: | --- |
+| f32 | 8 | 0 (off) | ~10.0k | baseline |
+| f32 | 8 | 128 | ~11.4k | +14%, loss identical to 4 decimals |
+| bf16 mixed (f32 master weights) | 8 | 0 | ~11.8k | baseline (before: pure-bf16 weights, ~11.6k) |
+| bf16 mixed | 8 | 128 | ~15.0k | +27% |
+| bf16 mixed | 12 | 128 | ~15-17k | |
+| bf16 mixed | 16 | 128 | ~15-17k | **fits now**; before this work batch 16 collapsed to <0.5k tok/s (VRAM cliff) |
+| bf16 mixed | 24 | 128 | ~4-7k | VRAM cliff again |
+
+Overall: best sustained throughput went from ~11.6k to ~16-17k tok/s (about 1.4x) and batch 16 became usable. The loss with chunked attention matches the non-chunked run to 4 decimals (e.g. 6.2773 at step 10, f32).
+
+**What the profile says is still slow:** backward is ~70% of a step, and in bf16 the decomposed elementwise ops (RMSNorm, QK-norm + RoPE, softmax) dominate the forward pass, not the matmuls. Fused kernels with backward (RMSNorm, RoPE, flash-style attention) are the next real gain; candle's fused RMSNorm/RoPE ops only have forward kernels, so training uses the decomposed versions.
+
+**Not done / rejected:** activation checkpointing and `candle-flash-attn` were planned for a follow-up (08b) and have not been attempted. The Gemini (`agy`) job that did most of this ran out of quota mid-way; the final tolerance fix, benchmark sweep and docs were finished by hand.

@@ -17,6 +17,29 @@ use crate::error::{Result, TrainError};
 use crate::logprob::DEFAULT_LOGPROB_CHUNK;
 use crate::optim::AdamW;
 use crate::preset::{Preset, TrainMode};
+use crate::profiler::{StepPhaseTimings, TrainProfiler};
+
+/// Optional runtime efficiency and profiling controls passed to [`crate::TrainLoop::run_with_options`].
+#[derive(Debug, Clone)]
+pub struct TrainRuntimeOptions {
+    /// Enables synchronized per-phase and single-step per-op profiling (`--profile` / `RUSTRAL_PROFILE=1`).
+    pub profile: bool,
+    /// Master parameter storage dtype for trainable `Var`s (default `F32` for true mixed precision
+    /// when `TrainConfig::dtype` is `Bf16` or `F16`).
+    pub param_dtype: TrainDType,
+    /// Query chunk size for memory-lean attention (`0` disables chunking).
+    pub attn_chunk_size: usize,
+}
+
+impl Default for TrainRuntimeOptions {
+    fn default() -> Self {
+        Self {
+            profile: false,
+            param_dtype: TrainDType::F32,
+            attn_chunk_size: 128,
+        }
+    }
+}
 
 /// Where `--resume` should look for an existing checkpoint directory.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -162,6 +185,26 @@ pub trait StepObjective {
         device: &Device,
         next_step: usize,
     ) -> Result<StepLoss>;
+
+    /// Profiled variant of [`Self::compute_loss`] that records phase timings (`h2d`, `forward`,
+    /// `loss`) when `profiler.is_enabled()` is `true`.
+    #[allow(clippy::too_many_arguments)]
+    fn compute_loss_profiled(
+        &mut self,
+        model: &RustralModel,
+        batch: &TrainBatch,
+        device: &Device,
+        next_step: usize,
+        _total_steps: usize,
+        profiler: &mut TrainProfiler,
+        timings: &mut StepPhaseTimings,
+    ) -> Result<StepLoss> {
+        profiler.sync(device)?;
+        let t = profiler.start();
+        let out = self.compute_loss(model, batch, device, next_step)?;
+        timings.forward_ms += profiler.finish(t, device)?;
+        Ok(out)
+    }
 
     /// Optional callback invoked after a finite optimizer step finishes.
     fn on_optimizer_step(&mut self, _model: &RustralModel, _step: usize) -> Result<()> {

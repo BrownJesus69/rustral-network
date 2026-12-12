@@ -11,10 +11,16 @@ use rand::{Rng, SeedableRng};
 use rustral_model::{apply_lora, LoraConfig, RustralConfig, RustralModel};
 use tracing::{info, warn};
 
-use crate::checkpoint::{default_resume_dir, load_weights_into_varmap};
-use crate::config::{ResumeSource, TrainConfig};
+use crate::checkpoint::{
+    default_resume_dir, load_resume_state, load_weights_into_varmap, resolve_output_dirs,
+    restore_checkpoint,
+};
+use crate::config::{ResumeSource, StepObjective, TrainConfig, TrainRuntimeOptions};
+use crate::device::{log_device_memory, resolve_device, validate_device_dtype, ResolvedDevice};
 use crate::error::{Result, TrainError};
+use crate::optim::{AdamW, AdamWConfig};
 use crate::preset::TrainMode;
+use crate::summary::{compute_param_counts, RunSummary};
 
 /// Deterministically initializes all tensors in `varmap` using `seed`:
 /// - `*norm.weight`: `1.0`
@@ -222,4 +228,151 @@ pub fn build_frozen_model(
 
     let vb = VarBuilder::from_tensors(frozen_tensors, dtype, device);
     Ok(RustralModel::new(model_cfg, vb)?)
+}
+
+pub(crate) struct BootstrapState {
+    pub(crate) resolved: ResolvedDevice,
+    pub(crate) compute_dtype: DType,
+    pub(crate) use_mixed_precision: bool,
+    pub(crate) model_cfg: RustralConfig,
+    pub(crate) lora_cfg: Option<LoraConfig>,
+    pub(crate) model: RustralModel,
+    pub(crate) trainable_varmap: VarMap,
+    pub(crate) optimizer: AdamW,
+    pub(crate) global_step: usize,
+    pub(crate) start_epoch: u64,
+    pub(crate) start_sampler_pos: usize,
+    pub(crate) skipped_steps: usize,
+    pub(crate) consec_skips: usize,
+    pub(crate) total_steps: usize,
+}
+
+pub(crate) fn bootstrap_training(
+    config: &TrainConfig,
+    micro_batches_per_epoch: usize,
+    objective: &mut dyn StepObjective,
+    options: &TrainRuntimeOptions,
+) -> Result<BootstrapState> {
+    config.validate()?;
+    let resolved = resolve_device(config.device, config.dtype)?;
+    let param_dtype = options.param_dtype.to_candle();
+    let compute_dtype = resolved.dtype;
+    let use_mixed_precision = param_dtype != compute_dtype;
+    if use_mixed_precision {
+        validate_device_dtype(
+            &resolved.device,
+            &resolved.device_label,
+            options.param_dtype,
+        )?;
+        info!(
+            "mixed_precision: compute_dtype={} param_dtype={}",
+            resolved.train_dtype, options.param_dtype
+        );
+    }
+    if !resolved.device.is_cpu() {
+        resolved.device.set_seed(config.seed)?;
+    }
+
+    let (_, ckpt_dir) = resolve_output_dirs(&config.out_dir, config.checkpoints_dir.as_deref());
+    let resume_dir = resolve_resume_dir(config.resume.as_ref(), &ckpt_dir, &config.run_name)?;
+    let resume_meta = match &resume_dir {
+        Some(dir) => Some(load_resume_state(dir)?),
+        None => None,
+    };
+
+    let model_cfg = resume_meta
+        .as_ref()
+        .map(|s| s.model_config.clone())
+        .unwrap_or_else(|| config.model_config.clone());
+    let lora_cfg = resume_meta
+        .as_ref()
+        .and_then(|s| s.lora_config.clone())
+        .or_else(|| config.lora_config.clone());
+
+    let (mut model, trainable_varmap) = build_model_and_varmap(
+        config,
+        &model_cfg,
+        lora_cfg.as_ref(),
+        resume_dir.is_some(),
+        param_dtype,
+        &resolved.device,
+    )?;
+    model.set_attn_chunk_size(options.attn_chunk_size);
+
+    let mut optimizer = AdamW::from_varmap(
+        &trainable_varmap,
+        AdamWConfig {
+            lr: config.lr,
+            weight_decay: config.weight_decay,
+            ..AdamWConfig::default()
+        },
+    )?;
+
+    let (global_step, start_epoch, start_sampler_pos, skipped_steps, consec_skips) =
+        if let Some(ref dir) = resume_dir {
+            let state = restore_checkpoint(
+                dir,
+                &trainable_varmap,
+                &mut optimizer,
+                param_dtype,
+                &resolved.device,
+            )?;
+            info!(
+                "resumed from {} (epoch={}, step={}, sampler_pos={}, skipped={})",
+                dir.display(),
+                state.epoch,
+                state.step,
+                state.sampler_position,
+                state.skipped_steps
+            );
+            (
+                state.step,
+                state.epoch,
+                state.sampler_position,
+                state.skipped_steps,
+                state.consecutive_skipped_steps,
+            )
+        } else {
+            (0usize, 0u64, 0usize, 0usize, 0usize)
+        };
+
+    objective.on_init(&model, &trainable_varmap, resolved.dtype, &resolved.device)?;
+
+    let opt_per_epoch = micro_batches_per_epoch.div_ceil(config.accum_steps).max(1);
+    let total_steps = config
+        .max_steps
+        .unwrap_or_else(|| opt_per_epoch.saturating_mul(config.epochs as usize))
+        .max(1);
+
+    let summary = RunSummary {
+        mode: config.mode,
+        preset: config.preset,
+        params: compute_param_counts(&model_cfg, count_varmap_elems(&trainable_varmap)?),
+        use_moe: model_cfg.use_moe,
+        tokens_per_opt_step: config.batch_size * config.accum_steps * config.max_seq_len,
+        total_steps,
+        epochs: config.epochs,
+        max_seq_len: config.max_seq_len,
+        dtype: resolved.train_dtype,
+        device: resolved.device_label.clone(),
+    };
+    summary.log();
+    log_device_memory("startup", &resolved.device);
+
+    Ok(BootstrapState {
+        resolved,
+        compute_dtype,
+        use_mixed_precision,
+        model_cfg,
+        lora_cfg,
+        model,
+        trainable_varmap,
+        optimizer,
+        global_step,
+        start_epoch,
+        start_sampler_pos,
+        skipped_steps,
+        consec_skips,
+        total_steps,
+    })
 }

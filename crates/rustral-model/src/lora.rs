@@ -56,9 +56,9 @@ impl LoraConfig {
 /// Low-rank residual adapter computing `scaling * B(A(x))`.
 #[derive(Debug, Clone)]
 pub struct LoraAdapter {
-    a: Linear,
-    b: Linear,
-    scaling: f64,
+    pub(crate) a: Linear,
+    pub(crate) b: Linear,
+    pub(crate) scaling: f64,
 }
 
 impl LoraAdapter {
@@ -123,8 +123,8 @@ impl LoraAdapter {
 /// Linear layer with an optional attached [`LoraAdapter`].
 #[derive(Debug, Clone)]
 pub struct LoraLinear {
-    base: Linear,
-    lora: Option<LoraAdapter>,
+    pub(crate) base: Linear,
+    pub(crate) lora: Option<LoraAdapter>,
 }
 
 impl LoraLinear {

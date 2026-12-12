@@ -27,10 +27,10 @@ pub struct ModelOutput {
 
 #[derive(Debug, Clone)]
 pub(crate) struct DecoderLayer {
-    self_attn: Attention,
-    input_layernorm: RmsNorm,
-    post_attention_layernorm: RmsNorm,
-    mlp: Mlp,
+    pub(crate) self_attn: Attention,
+    pub(crate) input_layernorm: RmsNorm,
+    pub(crate) post_attention_layernorm: RmsNorm,
+    pub(crate) mlp: Mlp,
 }
 
 impl DecoderLayer {
@@ -153,6 +153,20 @@ impl RustralModel {
     /// Returns the device on which the model weights reside.
     pub fn device(&self) -> &Device {
         &self.device
+    }
+
+    /// Configures query-chunked attention block size across all decoder layers (`0` disables).
+    pub fn set_attn_chunk_size(&mut self, chunk_size: usize) {
+        for layer in &mut self.layers {
+            layer.self_attn.set_attn_chunk_size(chunk_size);
+        }
+    }
+
+    /// Returns the active query-chunked attention block size (`0` = disabled).
+    pub fn attn_chunk_size(&self) -> usize {
+        self.layers
+            .first()
+            .map_or(0, |l| l.self_attn.attn_chunk_size())
     }
 
     /// Allocates an empty [`KvCache`] sized for this model's layer count.

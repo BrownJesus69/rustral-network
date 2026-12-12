@@ -9,7 +9,7 @@ use rustral_data::{PretrainDataset, SftConfig, SftDataset};
 use rustral_model::{merge_lora_files, LoraConfig};
 use rustral_train::{
     build_model_config, DeviceSpec, Preset, PretrainBatchSource, ResumeSource, SftBatchSource,
-    TrainConfig, TrainDType, TrainHooks, TrainLoop, TrainMode,
+    TrainConfig, TrainDType, TrainHooks, TrainLoop, TrainMode, TrainRuntimeOptions,
 };
 use tracing::info;
 
@@ -133,6 +133,9 @@ pub(crate) struct TrainArgs {
     /// Compute precision (`f32`, `bf16`, `f16`).
     #[arg(long, default_value = "f32")]
     pub dtype: TrainDType,
+    /// Master parameter storage precision (`f32`, `bf16`, `f16`; default `f32` for true mixed precision).
+    #[arg(long, default_value = "f32")]
+    pub param_dtype: TrainDType,
     /// Inference weight export precision (`f16`, `bf16`, `f32`; default `f16`).
     #[arg(long, default_value = "f16")]
     pub save_dtype: TrainDType,
@@ -148,6 +151,12 @@ pub(crate) struct TrainArgs {
     /// Resume from `<checkpoints>/<name>_resume/` (flag only) or an explicit resume directory path.
     #[arg(long, num_args = 0..=1, default_missing_value = "auto")]
     pub resume: Option<String>,
+    /// Enable synchronized per-phase and single-step per-op profiling (also `RUSTRAL_PROFILE=1`).
+    #[arg(long, default_value_t = false)]
+    pub profile: bool,
+    /// Query chunk size for memory-lean attention (`0` disables chunking, default `128`).
+    #[arg(long, default_value_t = 128)]
+    pub attn_chunk: usize,
 }
 
 pub(crate) fn dispatch_train(mode: TrainSubcommand) -> Result<()> {
@@ -268,6 +277,11 @@ pub(crate) fn build_train_config(
 fn run_train(mode: TrainMode, args: TrainArgs, lora_config: Option<LoraConfig>) -> Result<()> {
     let tokenizer = load_tokenizer(&args.tokenizer)?;
     let config = build_train_config(mode, &args, lora_config, tokenizer.vocab_size())?;
+    let options = TrainRuntimeOptions {
+        profile: args.profile,
+        param_dtype: args.param_dtype,
+        attn_chunk_size: args.attn_chunk,
+    };
     let mut hooks = TrainHooks {
         cancel: Some(install_cancel_handler()),
         loss_hook: None,
@@ -281,7 +295,7 @@ fn run_train(mode: TrainMode, args: TrainArgs, lora_config: Option<LoraConfig>) 
             })?;
             let source =
                 PretrainBatchSource::new(&ds, config.batch_size, config.seed, true, false)?;
-            TrainLoop::run(&config, &source, &mut hooks)?
+            TrainLoop::run_with_options(&config, &source, &mut hooks, &options)?
         }
         TrainMode::Sft | TrainMode::Lora => {
             let mut sft_cfg = SftConfig::new(config.max_seq_len);
@@ -289,7 +303,7 @@ fn run_train(mode: TrainMode, args: TrainArgs, lora_config: Option<LoraConfig>) 
             let ds = SftDataset::new(&args.data, Arc::clone(&tokenizer), sft_cfg)
                 .with_context(|| format!("failed to open SFT data {}", args.data.display()))?;
             let source = SftBatchSource::new(&ds, config.batch_size, config.seed, true, false)?;
-            TrainLoop::run(&config, &source, &mut hooks)?
+            TrainLoop::run_with_options(&config, &source, &mut hooks, &options)?
         }
         TrainMode::Dpo | TrainMode::Distill | TrainMode::Grpo => {
             unreachable!("post-training modes dispatch through posttrain.rs")

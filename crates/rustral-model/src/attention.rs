@@ -1,15 +1,11 @@
 //! Grouped-Query Attention (GQA) with QK RMSNorm, RoPE, and KV caching.
 
-use candle_core::{DType, Module, Tensor, D};
-use candle_nn::{
-    ops::{softmax, softmax_last_dim},
-    Linear, VarBuilder,
-};
+use candle_core::{Module, Tensor, D};
+use candle_nn::{Linear, VarBuilder};
 
 use crate::config::RustralConfig;
-use crate::error::{ModelError, Result};
+use crate::error::Result;
 use crate::lora::LoraLinear;
-use crate::mask::cached_causal_mask;
 use crate::norm::RmsNorm;
 use crate::rope::{apply_rope_fused_bhtd, apply_rotary_pos_emb, RopeSlice};
 
@@ -33,17 +29,18 @@ pub fn repeat_kv(x: &Tensor, n_rep: usize) -> Result<Tensor> {
 /// Grouped-query self-attention layer with per-head QK RMSNorm applied before RoPE.
 #[derive(Debug, Clone)]
 pub struct Attention {
-    q_proj: LoraLinear,
-    k_proj: LoraLinear,
-    v_proj: LoraLinear,
-    o_proj: LoraLinear,
-    qkv_fused: Option<Linear>,
-    q_norm: RmsNorm,
-    k_norm: RmsNorm,
-    n_heads: usize,
-    n_kv_heads: usize,
-    n_rep: usize,
-    head_dim: usize,
+    pub(crate) q_proj: LoraLinear,
+    pub(crate) k_proj: LoraLinear,
+    pub(crate) v_proj: LoraLinear,
+    pub(crate) o_proj: LoraLinear,
+    pub(crate) qkv_fused: Option<Linear>,
+    pub(crate) q_norm: RmsNorm,
+    pub(crate) k_norm: RmsNorm,
+    pub(crate) n_heads: usize,
+    pub(crate) n_kv_heads: usize,
+    pub(crate) n_rep: usize,
+    pub(crate) head_dim: usize,
+    pub(crate) attn_chunk_size: usize,
 }
 
 impl Attention {
@@ -93,7 +90,18 @@ impl Attention {
             n_kv_heads,
             n_rep,
             head_dim,
+            attn_chunk_size: 0,
         })
+    }
+
+    /// Configures query-chunked attention block size (`0` disables chunking).
+    pub fn set_attn_chunk_size(&mut self, chunk_size: usize) {
+        self.attn_chunk_size = chunk_size;
+    }
+
+    /// Returns the active query-chunked attention block size (`0` = disabled).
+    pub fn attn_chunk_size(&self) -> usize {
+        self.attn_chunk_size
     }
 
     pub(crate) fn visit_linears(
@@ -190,61 +198,7 @@ impl Attention {
             CacheTarget::None => (xk_bhtd, xv_bhtd, 0),
         };
 
-        let total_len = past_len + seq_len;
-
-        let scale = (self.head_dim as f64).sqrt();
-        let raw_scores = if self.n_rep > 1 {
-            let q_gqa =
-                xq_bhtd.reshape((bsz, self.n_kv_heads, self.n_rep * seq_len, self.head_dim))?;
-            q_gqa.matmul(&xk_bhtd.transpose(2, 3)?)?.reshape((
-                bsz,
-                self.n_heads,
-                seq_len,
-                total_len,
-            ))?
-        } else {
-            xq_bhtd.matmul(&xk_bhtd.transpose(2, 3)?)?
-        };
-        let mut scores = (raw_scores.to_dtype(DType::F32)? / scale)?;
-
-        if seq_len > 1 {
-            let causal = cached_causal_mask(seq_len, total_len, past_len, x.device())?;
-            scores = scores.broadcast_add(&causal)?;
-        }
-
-        if let Some(mask) = attention_mask {
-            let (mask_b, mask_t) = mask.dims2()?;
-            if mask_b != bsz || mask_t != total_len {
-                return Err(ModelError::InvalidShape {
-                    expected: format!("[{bsz}, {total_len}]"),
-                    actual: format!("[{mask_b}, {mask_t}]"),
-                });
-            }
-            let mask_f32 = mask.to_dtype(DType::F32)?;
-            let pad_bias = (((mask_f32.neg()? + 1.0)? * -1e9_f64)?)
-                .unsqueeze(1)?
-                .unsqueeze(2)?;
-            scores = scores.broadcast_add(&pad_bias)?;
-        }
-
-        // `softmax_last_dim` uses rayon unconditionally; only beneficial above small decode sizes.
-        let n_score_rows = bsz * self.n_heads * seq_len;
-        let attn_probs = if !scores.track_op() && n_score_rows >= 64 {
-            softmax_last_dim(&scores.contiguous()?)?
-        } else {
-            softmax(&scores, D::Minus1)?
-        }
-        .to_dtype(xq_bhtd.dtype())?;
-
-        let output = if self.n_rep > 1 {
-            let probs_gqa =
-                attn_probs.reshape((bsz, self.n_kv_heads, self.n_rep * seq_len, total_len))?;
-            probs_gqa
-                .matmul(&xv_bhtd)?
-                .reshape((bsz, self.n_heads, seq_len, self.head_dim))?
-        } else {
-            attn_probs.matmul(&xv_bhtd)?
-        };
+        let output = self.compute_sdpa(&xq_bhtd, &xk_bhtd, &xv_bhtd, past_len, attention_mask)?;
         let output = if seq_len == 1 {
             output.reshape((bsz, 1, self.n_heads * self.head_dim))?
         } else {
@@ -258,7 +212,33 @@ impl Attention {
         self.o_proj.forward(&output)
     }
 
-    fn project_qkv(
+    pub(crate) fn compute_sdpa(
+        &self,
+        xq_bhtd: &Tensor,
+        xk_bhtd: &Tensor,
+        xv_bhtd: &Tensor,
+        past_len: usize,
+        attention_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let seq_len = xq_bhtd.dim(2)?;
+        if self.attn_chunk_size > 0 && seq_len > 1 {
+            crate::chunked_attn::chunked_sdpa(
+                xq_bhtd,
+                xk_bhtd,
+                xv_bhtd,
+                self.attn_chunk_size,
+                past_len,
+                self.n_heads,
+                self.n_kv_heads,
+                self.head_dim,
+                attention_mask,
+            )
+        } else {
+            self.compute_sdpa_eager(xq_bhtd, xk_bhtd, xv_bhtd, past_len, attention_mask)
+        }
+    }
+
+    pub(crate) fn project_qkv(
         &self,
         x: &Tensor,
         bsz: usize,
@@ -290,7 +270,7 @@ impl Attention {
         ))
     }
 
-    fn apply_rope(
+    pub(crate) fn apply_rope(
         &self,
         xq: Tensor,
         xk: Tensor,

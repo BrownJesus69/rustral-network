@@ -8,6 +8,7 @@
 #![deny(missing_docs)]
 
 pub mod attention;
+mod chunked_attn;
 pub mod config;
 pub mod convert;
 pub mod error;
@@ -17,9 +18,11 @@ mod kv_cache;
 pub mod lora;
 pub mod loss;
 mod mask;
+mod mixed;
 pub mod mlp;
 pub mod model;
 pub mod norm;
+pub mod profile;
 pub mod rope;
 
 pub use attention::{repeat_kv, Attention, KvCache};
@@ -40,4 +43,5 @@ pub use loss::{causal_lm_loss, IGNORE_INDEX};
 pub use mlp::{FeedForward, Mlp, MoeFeedForward};
 pub use model::{ModelOutput, RustralModel};
 pub use norm::RmsNorm;
+pub use profile::LayerBreakdown;
 pub use rope::{apply_rotary_pos_emb, precompute_freqs_cis};

@@ -222,7 +222,7 @@ fn resolve_auto_device() -> (Device, String, Option<String>) {
     (Device::Cpu, "cpu".to_string(), warning)
 }
 
-fn validate_device_dtype(
+pub(crate) fn validate_device_dtype(
     device: &Device,
     device_label: &str,
     train_dtype: TrainDType,
@@ -261,5 +261,67 @@ pub fn resolve_save_dtype(requested: TrainDType) -> DType {
             );
             DType::F32
         }
+    }
+}
+
+/// Snapshot of GPU device memory usage in bytes (`used`, `total`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeviceMemoryInfo {
+    /// Bytes currently allocated on the device.
+    pub used_bytes: usize,
+    /// Total device memory capacity in bytes.
+    pub total_bytes: usize,
+}
+
+impl DeviceMemoryInfo {
+    /// Used memory in MiB.
+    pub fn used_mib(self) -> f64 {
+        self.used_bytes as f64 / (1024.0 * 1024.0)
+    }
+
+    /// Total memory in MiB.
+    pub fn total_mib(self) -> f64 {
+        self.total_bytes as f64 / (1024.0 * 1024.0)
+    }
+}
+
+/// Queries CUDA device memory (`used`, `total`) via `cudarc::driver::result::mem_get_info`.
+///
+/// Returns `None` on non-CUDA devices or when compiled without the `cuda` feature.
+pub fn query_device_memory(device: &Device) -> Option<DeviceMemoryInfo> {
+    #[cfg(feature = "cuda")]
+    {
+        if let Device::Cuda(cuda_dev) = device {
+            let _ = device.synchronize();
+            let _ = cuda_dev.cuda_stream().context().bind_to_thread();
+            if let Ok((free, total)) =
+                candle_core::cuda_backend::cudarc::driver::result::mem_get_info()
+            {
+                return Some(DeviceMemoryInfo {
+                    used_bytes: total.saturating_sub(free),
+                    total_bytes: total,
+                });
+            }
+        }
+    }
+    let _ = device;
+    None
+}
+
+/// Logs CUDA memory usage (`used / total MiB`) for `stage` if `device` exposes memory info.
+pub fn log_device_memory(stage: &str, device: &Device) {
+    if let Some(mem) = query_device_memory(device) {
+        let pct = if mem.total_bytes > 0 {
+            100.0 * (mem.used_bytes as f64) / (mem.total_bytes as f64)
+        } else {
+            0.0
+        };
+        info!(
+            "cuda_memory stage={} used={:.1}MiB total={:.1}MiB ({:.1}%)",
+            stage,
+            mem.used_mib(),
+            mem.total_mib(),
+            pct
+        );
     }
 }
