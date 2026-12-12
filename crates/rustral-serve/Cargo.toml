@@ -6,4 +6,27 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+default = []
+cuda = ["rustral-model/cuda", "candle-core/cuda", "candle-nn/cuda"]
+
 [dependencies]
+axum = "0.8"
+candle-core = { workspace = true }
+candle-nn = { workspace = true }
+futures = "0.3"
+rand = { workspace = true }
+rustral-model = { path = "../rustral-model" }
+rustral-tokenizer = { path = "../rustral-tokenizer" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "net"] }
+tokio-stream = "0.1"
+tracing = "0.1"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+http-body-util = "0.1"
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
