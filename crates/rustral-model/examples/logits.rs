@@ -20,6 +20,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let logits = out.logits.squeeze(0)?;
     let argmax: Vec<u32> = logits.argmax(1)?.to_vec1()?;
     let last = logits.get(logits.dim(0)? - 1)?.to_vec1::<f32>()?;
-    println!("{}", serde_json::json!({ "argmax": argmax, "logits_last": last }));
+    println!(
+        "{}",
+        serde_json::json!({ "argmax": argmax, "logits_last": last })
+    );
     Ok(())
 }
