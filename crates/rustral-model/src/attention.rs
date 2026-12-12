@@ -1,58 +1,19 @@
 //! Grouped-Query Attention (GQA) with QK RMSNorm, RoPE, and KV caching.
 
-use candle_core::{DType, Device, Tensor, D};
-use candle_nn::{ops::softmax, VarBuilder};
+use candle_core::{DType, Module, Tensor, D};
+use candle_nn::{
+    ops::{softmax, softmax_last_dim},
+    Linear, VarBuilder,
+};
 
 use crate::config::RustralConfig;
 use crate::error::{ModelError, Result};
 use crate::lora::LoraLinear;
+use crate::mask::cached_causal_mask;
 use crate::norm::RmsNorm;
-use crate::rope::apply_rotary_pos_emb;
+use crate::rope::{apply_rope_fused_bhtd, apply_rotary_pos_emb, RopeSlice};
 
-/// Per-layer key/value cache holding `(k, v)` tensors of shape `[B, T_past, n_kv_heads, head_dim]`.
-#[derive(Debug, Clone)]
-pub struct KvCache {
-    layers: Vec<Option<(Tensor, Tensor)>>,
-}
-
-impl KvCache {
-    /// Creates an empty KV cache for `num_layers` transformer blocks.
-    pub fn new(num_layers: usize) -> Self {
-        Self {
-            layers: vec![None; num_layers],
-        }
-    }
-
-    /// Returns the number of cached sequence positions (0 if empty).
-    pub fn seq_len(&self) -> Result<usize> {
-        match self.layers.first().and_then(|slot| slot.as_ref()) {
-            Some((k, _)) => Ok(k.dim(1)?),
-            None => Ok(0),
-        }
-    }
-
-    /// Returns the number of layer slots in this cache.
-    pub fn num_layers(&self) -> usize {
-        self.layers.len()
-    }
-
-    /// Returns an immutable slice of per-layer cache entries.
-    pub fn layers(&self) -> &[Option<(Tensor, Tensor)>] {
-        &self.layers
-    }
-
-    /// Returns a mutable slice of per-layer cache entries.
-    pub fn layers_mut(&mut self) -> &mut [Option<(Tensor, Tensor)>] {
-        &mut self.layers
-    }
-
-    /// Clears all cached key/value tensors while retaining layer capacity.
-    pub fn clear(&mut self) {
-        for slot in &mut self.layers {
-            *slot = None;
-        }
-    }
-}
+pub use crate::kv_cache::KvCache;
 
 /// Repeats key/value heads `n_rep` times along the head dimension using `expand` + `reshape`.
 ///
@@ -76,6 +37,7 @@ pub struct Attention {
     k_proj: LoraLinear,
     v_proj: LoraLinear,
     o_proj: LoraLinear,
+    qkv_fused: Option<Linear>,
     q_norm: RmsNorm,
     k_norm: RmsNorm,
     n_heads: usize,
@@ -100,6 +62,22 @@ impl Attention {
             LoraLinear::load_no_bias(config.hidden_size, n_kv_heads * head_dim, vb.pp("v_proj"))?;
         let o_proj =
             LoraLinear::load_no_bias(n_heads * head_dim, config.hidden_size, vb.pp("o_proj"))?;
+        let qkv_fused = if !q_proj.base().weight().is_variable()
+            && !k_proj.base().weight().is_variable()
+            && !v_proj.base().weight().is_variable()
+        {
+            let fused_w = Tensor::cat(
+                &[
+                    q_proj.base().weight(),
+                    k_proj.base().weight(),
+                    v_proj.base().weight(),
+                ],
+                0,
+            )?;
+            Some(Linear::new(fused_w, None))
+        } else {
+            None
+        };
         let q_norm = RmsNorm::load(head_dim, config.rms_norm_eps, vb.pp("q_norm"))?;
         let k_norm = RmsNorm::load(head_dim, config.rms_norm_eps, vb.pp("k_norm"))?;
 
@@ -108,6 +86,7 @@ impl Attention {
             k_proj,
             v_proj,
             o_proj,
+            qkv_fused,
             q_norm,
             k_norm,
             n_heads,
@@ -154,56 +133,82 @@ impl Attention {
         layer_cache: Option<&mut Option<(Tensor, Tensor)>>,
         attention_mask: Option<&Tensor>,
     ) -> Result<Tensor> {
+        let rope = RopeSlice {
+            cos,
+            sin,
+            cos_half: None,
+            sin_half: None,
+        };
+        let target = match layer_cache {
+            Some(slot) => CacheTarget::Slot(slot),
+            None => CacheTarget::None,
+        };
+        self.forward_impl(x, rope, target, attention_mask)
+    }
+
+    pub(crate) fn forward_cached(
+        &self,
+        x: &Tensor,
+        rope: RopeSlice<'_>,
+        kv_cache: Option<(&mut KvCache, usize)>,
+        attention_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
+        let target = match kv_cache {
+            Some((cache, layer_idx)) => CacheTarget::Preallocated(cache, layer_idx),
+            None => CacheTarget::None,
+        };
+        self.forward_impl(x, rope, target, attention_mask)
+    }
+
+    fn forward_impl(
+        &self,
+        x: &Tensor,
+        rope: RopeSlice<'_>,
+        cache: CacheTarget<'_>,
+        attention_mask: Option<&Tensor>,
+    ) -> Result<Tensor> {
         let (bsz, seq_len, _) = x.dims3()?;
 
-        let xq = self
-            .q_proj
-            .forward(x)?
-            .reshape((bsz, seq_len, self.n_heads, self.head_dim))?;
-        let xk = self
-            .k_proj
-            .forward(x)?
-            .reshape((bsz, seq_len, self.n_kv_heads, self.head_dim))?;
-        let xv = self
-            .v_proj
-            .forward(x)?
-            .reshape((bsz, seq_len, self.n_kv_heads, self.head_dim))?;
+        let (xq, xk, xv) = self.project_qkv(x, bsz, seq_len)?;
 
         let xq = self.q_norm.forward(&xq)?;
         let xk = self.k_norm.forward(&xk)?;
 
-        let (xq, mut xk) = apply_rotary_pos_emb(&xq, &xk, cos, sin)?;
-        let mut xv = xv;
-
-        let past_len = if let Some(slot) = layer_cache {
-            let past_len = if let Some((past_k, past_v)) = slot.as_ref() {
-                let p_len = past_k.dim(1)?;
-                xk = Tensor::cat(&[past_k, &xk], 1)?;
-                xv = Tensor::cat(&[past_v, &xv], 1)?;
-                p_len
-            } else {
-                0
-            };
-            *slot = Some((xk.clone(), xv.clone()));
-            past_len
+        let (xq_bhtd, xk_bhtd) = self.apply_rope(xq, xk, rope, bsz, seq_len)?;
+        let xv_bhtd = if seq_len == 1 {
+            xv.contiguous()?
+                .reshape((bsz, self.n_kv_heads, 1, self.head_dim))?
         } else {
-            0
+            xv.transpose(1, 2)?.contiguous()?
+        };
+
+        let (xk_bhtd, xv_bhtd, past_len) = match cache {
+            CacheTarget::Preallocated(kv, layer_idx) => {
+                kv.append_layer_bhtd(layer_idx, &xk_bhtd, &xv_bhtd)?
+            }
+            CacheTarget::Slot(slot) => KvCache::append_slot(slot, &xk_bhtd, &xv_bhtd)?,
+            CacheTarget::None => (xk_bhtd, xv_bhtd, 0),
         };
 
         let total_len = past_len + seq_len;
 
-        let xq = xq.transpose(1, 2)?.contiguous()?;
-        let xk = repeat_kv(&xk, self.n_rep)?.transpose(1, 2)?.contiguous()?;
-        let xv = repeat_kv(&xv, self.n_rep)?.transpose(1, 2)?.contiguous()?;
-
         let scale = (self.head_dim as f64).sqrt();
-        let mut scores = (xq
-            .matmul(&xk.transpose(2, 3)?.contiguous()?)?
-            .to_dtype(DType::F32)?
-            / scale)?;
+        let raw_scores = if self.n_rep > 1 {
+            let q_gqa =
+                xq_bhtd.reshape((bsz, self.n_kv_heads, self.n_rep * seq_len, self.head_dim))?;
+            q_gqa.matmul(&xk_bhtd.transpose(2, 3)?)?.reshape((
+                bsz,
+                self.n_heads,
+                seq_len,
+                total_len,
+            ))?
+        } else {
+            xq_bhtd.matmul(&xk_bhtd.transpose(2, 3)?)?
+        };
+        let mut scores = (raw_scores.to_dtype(DType::F32)? / scale)?;
 
         if seq_len > 1 {
-            let causal = build_causal_mask(seq_len, total_len, past_len, x.device())?;
+            let causal = cached_causal_mask(seq_len, total_len, past_len, x.device())?;
             scores = scores.broadcast_add(&causal)?;
         }
 
@@ -222,33 +227,103 @@ impl Attention {
             scores = scores.broadcast_add(&pad_bias)?;
         }
 
-        let attn_probs = softmax(&scores, D::Minus1)?.to_dtype(xq.dtype())?;
-        let output = attn_probs.matmul(&xv)?;
-        let output = output.transpose(1, 2)?.contiguous()?.reshape((
-            bsz,
-            seq_len,
-            self.n_heads * self.head_dim,
-        ))?;
+        // `softmax_last_dim` uses rayon unconditionally; only beneficial above small decode sizes.
+        let n_score_rows = bsz * self.n_heads * seq_len;
+        let attn_probs = if !scores.track_op() && n_score_rows >= 64 {
+            softmax_last_dim(&scores.contiguous()?)?
+        } else {
+            softmax(&scores, D::Minus1)?
+        }
+        .to_dtype(xq_bhtd.dtype())?;
+
+        let output = if self.n_rep > 1 {
+            let probs_gqa =
+                attn_probs.reshape((bsz, self.n_kv_heads, self.n_rep * seq_len, total_len))?;
+            probs_gqa
+                .matmul(&xv_bhtd)?
+                .reshape((bsz, self.n_heads, seq_len, self.head_dim))?
+        } else {
+            attn_probs.matmul(&xv_bhtd)?
+        };
+        let output = if seq_len == 1 {
+            output.reshape((bsz, 1, self.n_heads * self.head_dim))?
+        } else {
+            output.transpose(1, 2)?.contiguous()?.reshape((
+                bsz,
+                seq_len,
+                self.n_heads * self.head_dim,
+            ))?
+        };
 
         self.o_proj.forward(&output)
     }
+
+    fn project_qkv(
+        &self,
+        x: &Tensor,
+        bsz: usize,
+        seq_len: usize,
+    ) -> Result<(Tensor, Tensor, Tensor)> {
+        let q_shape = (bsz, seq_len, self.n_heads, self.head_dim);
+        let kv_shape = (bsz, seq_len, self.n_kv_heads, self.head_dim);
+        if bsz * seq_len == 1
+            && self.q_proj.lora().is_none()
+            && self.k_proj.lora().is_none()
+            && self.v_proj.lora().is_none()
+        {
+            if let Some(qkv) = &self.qkv_fused {
+                let q_dim = self.n_heads * self.head_dim;
+                let kv_dim = self.n_kv_heads * self.head_dim;
+                let proj = qkv.forward(x)?;
+                return Ok((
+                    proj.narrow(D::Minus1, 0, q_dim)?.reshape(q_shape)?,
+                    proj.narrow(D::Minus1, q_dim, kv_dim)?.reshape(kv_shape)?,
+                    proj.narrow(D::Minus1, q_dim + kv_dim, kv_dim)?
+                        .reshape(kv_shape)?,
+                ));
+            }
+        }
+        Ok((
+            self.q_proj.forward(x)?.reshape(q_shape)?,
+            self.k_proj.forward(x)?.reshape(kv_shape)?,
+            self.v_proj.forward(x)?.reshape(kv_shape)?,
+        ))
+    }
+
+    fn apply_rope(
+        &self,
+        xq: Tensor,
+        xk: Tensor,
+        rope: RopeSlice<'_>,
+        bsz: usize,
+        seq_len: usize,
+    ) -> Result<(Tensor, Tensor)> {
+        let to_bhtd = |t: Tensor, heads: usize| -> Result<Tensor> {
+            if seq_len == 1 {
+                Ok(t.contiguous()?.reshape((bsz, heads, 1, self.head_dim))?)
+            } else {
+                Ok(t.transpose(1, 2)?.contiguous()?)
+            }
+        };
+        if let (Some(ch), Some(sh)) = (rope.cos_half, rope.sin_half) {
+            if !xq.track_op() && !xk.track_op() {
+                let q_bhtd = to_bhtd(xq, self.n_heads)?;
+                let k_bhtd = to_bhtd(xk, self.n_kv_heads)?;
+                return apply_rope_fused_bhtd(&q_bhtd, &k_bhtd, ch, sh);
+            }
+        }
+        let (q_rot, k_rot) = apply_rotary_pos_emb(&xq, &xk, rope.cos, rope.sin)?;
+        Ok((
+            to_bhtd(q_rot, self.n_heads)?,
+            to_bhtd(k_rot, self.n_kv_heads)?,
+        ))
+    }
 }
 
-fn build_causal_mask(
-    seq_len: usize,
-    total_len: usize,
-    past_len: usize,
-    device: &Device,
-) -> Result<Tensor> {
-    let mut data = vec![0.0_f32; seq_len * total_len];
-    for q_idx in 0..seq_len {
-        let max_key = past_len + q_idx;
-        let row_offset = q_idx * total_len;
-        for k_idx in (max_key + 1)..total_len {
-            data[row_offset + k_idx] = f32::NEG_INFINITY;
-        }
-    }
-    Ok(Tensor::from_vec(data, (1, 1, seq_len, total_len), device)?)
+enum CacheTarget<'a> {
+    None,
+    Slot(&'a mut Option<(Tensor, Tensor)>),
+    Preallocated(&'a mut KvCache, usize),
 }
 
 #[cfg(test)]

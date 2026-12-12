@@ -6,6 +6,7 @@ use candle_nn::Linear;
 use crate::attention::KvCache;
 use crate::error::{ModelError, Result};
 use crate::model::RustralModel;
+use crate::rope::RopeSlice;
 
 /// Post-norm hidden states and MoE auxiliary loss returned by [`RustralModel::forward_hidden`]
 /// without materializing the full `[B, T, vocab_size]` logits tensor.
@@ -40,6 +41,7 @@ impl RustralModel {
                 "input_ids sequence length must be > 0".to_string(),
             ));
         }
+
         let start_pos = if let Some(ref kv) = cache {
             if kv.num_layers() != self.layers.len() {
                 return Err(ModelError::InvalidInput(format!(
@@ -52,6 +54,7 @@ impl RustralModel {
         } else {
             0
         };
+
         if start_pos + seq_len > self.config.max_position_embeddings {
             return Err(ModelError::InvalidInput(format!(
                 "sequence positions {}..{} exceed max_position_embeddings ({})",
@@ -63,29 +66,25 @@ impl RustralModel {
 
         let cos = self.freqs_cos.narrow(0, start_pos, seq_len)?;
         let sin = self.freqs_sin.narrow(0, start_pos, seq_len)?;
+        let cos_half = self.freqs_cos_half.narrow(0, start_pos, seq_len)?;
+        let sin_half = self.freqs_sin_half.narrow(0, start_pos, seq_len)?;
+        let rope = RopeSlice {
+            cos: &cos,
+            sin: &sin,
+            cos_half: Some(&cos_half),
+            sin_half: Some(&sin_half),
+        };
+
         let mut hidden = self.embed_tokens.forward(input_ids)?;
         let mut aux_loss = Tensor::zeros((), DType::F32, &self.device)?;
-
-        match cache {
-            Some(kv) => {
-                for (layer, slot) in self.layers.iter().zip(kv.layers_mut().iter_mut()) {
-                    let (next_hidden, layer_aux) =
-                        layer.forward(&hidden, &cos, &sin, Some(slot), attention_mask, train)?;
-                    hidden = next_hidden;
-                    if self.config.use_moe && train && self.config.router_aux_loss_coef > 0.0 {
-                        aux_loss = (aux_loss + layer_aux)?;
-                    }
-                }
-            }
-            None => {
-                for layer in &self.layers {
-                    let (next_hidden, layer_aux) =
-                        layer.forward(&hidden, &cos, &sin, None, attention_mask, train)?;
-                    hidden = next_hidden;
-                    if self.config.use_moe && train && self.config.router_aux_loss_coef > 0.0 {
-                        aux_loss = (aux_loss + layer_aux)?;
-                    }
-                }
+        let mut cache = cache;
+        for (layer_idx, layer) in self.layers.iter().enumerate() {
+            let kv_slot = cache.as_deref_mut().map(|kv| (kv, layer_idx));
+            let (next_hidden, layer_aux) =
+                layer.forward(&hidden, rope, kv_slot, attention_mask, train)?;
+            hidden = next_hidden;
+            if self.config.use_moe && train && self.config.router_aux_loss_coef > 0.0 {
+                aux_loss = (aux_loss + layer_aux)?;
             }
         }
 
