@@ -1,0 +1,10 @@
+/target
+plans/out/
+*.safetensors
+!fixtures/**/*.safetensors
+*.pth
+/out
+/checkpoints
+/dataset
+.venv
+__pycache__

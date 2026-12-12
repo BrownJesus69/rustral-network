@@ -1,0 +1,13 @@
+[package]
+name = "rustral-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "rustral"
+path = "src/main.rs"
+
+[dependencies]
