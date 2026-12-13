@@ -2,7 +2,7 @@
 
 A pure-Rust port of [MiniMind](https://github.com/jingyaogong/minimind) (Apache-2.0) built on `candle-core` and `candle-nn`, packaged as a single `rustral` CLI binary covering tokenization, dataset inspection, pretraining, SFT, LoRA, DPO, distillation, GRPO/CISPO, checkpoint conversion, interactive chat, and OpenAI-compatible serving.
 
-See [`ISSUES.md`](ISSUES.md) for the list of upstream issues addressed by design (sorted-dispatch MoE, straight-through top-1 router gradients, full-sequence SFT label masking before truncation, incremental `<tool_call>` SSE parsing, explicit device/dtype logging, chunked post-training logprobs, and non-duplicating checkpoints).
+See [`ISSUES.md`](ISSUES.md) for the upstream issues this port targets and an honest status for each (sorted-dispatch MoE, straight-through top-1 router gradients, full-sequence SFT label masking before truncation, incremental `<tool_call>` SSE parsing, explicit device/dtype logging, chunked post-training logprobs, and non-duplicating checkpoints are done; a tool-execution sandbox, `rustral data gen-arith` and pluggable block variants are not).
 
 ## Status (what is verified, what is not)
 
@@ -17,6 +17,7 @@ Verified on Windows 11 (i9-14900HX): CPU `cargo test --workspace` has 71 passing
 Not verified / known limits:
 - **CUDA is verified** on one machine (RTX 4080 Laptop 12 GB, CUDA 13.4, Windows). Differentiable fused RMSNorm, QK-norm/RoPE, SwiGLU and cross-entropy are enabled by default (`--fused-ops on|off`); optional `--grad-checkpoint` trades recomputation for memory. Independent re-run, 64M model, seq 340, bf16, 40 steps, logged tok/s at step 40 (laptop-GPU noise about 5-10%): batch 8 **15.0k -> 24.5k**, batch 16 **17.6k -> 30.3k** (fused off -> on, losses agree to ~3 decimals); batch 24 **~2.4k (VRAM cliff) -> 32-34k**; batch 24 with `--grad-checkpoint` **14.1k (fused off) / 26.2k (fused on)**. F32 gains are smaller. The complete 32-case matrix and its audit are in [`BENCHMARKS.md`](BENCHMARKS.md). Attention is still query-chunked; FlashAttention could not be fetched, so it is unverified. See [`docs/CUDA.md`](docs/CUDA.md) for commands and limits. Metal has never been run.
 - **Versus the original (estimate, not measured)**: upstream reports ~1.21 h per epoch of `pretrain_t2t_mini` (1.2 GB) for the 64M model on one RTX 3090, which back-calculates to roughly 55-90k tok/s under assumed 3-4.5 bytes/token. Rustral's 32-34k tok/s on a laptop 4080 is therefore probably about 0.5-0.8x of upstream throughput after adjusting for hardware. No PyTorch GPU baseline was run on this machine, so treat this as an educated guess.
+- **CI is CPU-only** (Ubuntu and Windows runners run `fmt`, `clippy -D warnings` and `cargo test --workspace` without the `cuda` feature). All CUDA results above, including the fused-kernel and checkpoint gradient tests, were produced by hand on one machine and are not re-checked by CI.
 - MKL builds but could not run on the dev machine (missing Intel runtime DLL).
 - GRPO ships rule-based rewards only; neural reward models are not ported.
 - No real-scale training run has been done, so there are no quality numbers (loss/perplexity vs the original) yet.
@@ -216,3 +217,9 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+## Contributing, Security, License
+
+- Contributions: see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). Release history is in [`CHANGELOG.md`](CHANGELOG.md).
+- Security: `rustral serve` has no authentication and binds `127.0.0.1` by default. Read [`SECURITY.md`](SECURITY.md) before exposing it, and report vulnerabilities privately as described there.
+- License: Apache-2.0 ([`LICENSE`](LICENSE)). This project is a re-implementation of [MiniMind](https://github.com/jingyaogong/minimind) (Apache-2.0); see [`NOTICE`](NOTICE). Datasets used to train MiniMind may carry their own licenses.

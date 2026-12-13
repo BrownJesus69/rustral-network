@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+description = "Byte-level BPE tokenizer training, loading and chat templates for Rustral"
+readme = "README.md"
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 minijinja = { version = "2", features = ["builtins", "json", "preserve_order"] }

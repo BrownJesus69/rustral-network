@@ -5,6 +5,10 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+description = "The rustral command line tool for training and serving small language models"
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [[bin]]
 name = "rustral"
@@ -23,11 +27,11 @@ candle-nn = { workspace = true }
 clap = { version = "4", features = ["derive"] }
 ctrlc = { version = "3", features = ["termination"] }
 rand = { workspace = true }
-rustral-data = { path = "../rustral-data" }
-rustral-model = { path = "../rustral-model" }
-rustral-serve = { path = "../rustral-serve" }
-rustral-tokenizer = { path = "../rustral-tokenizer" }
-rustral-train = { path = "../rustral-train" }
+rustral-data = { version = "0.1.0", path = "../rustral-data" }
+rustral-model = { version = "0.1.0", path = "../rustral-model" }
+rustral-serve = { version = "0.1.0", path = "../rustral-serve" }
+rustral-tokenizer = { version = "0.1.0", path = "../rustral-tokenizer" }
+rustral-train = { version = "0.1.0", path = "../rustral-train" }
 serde_json = { workspace = true }
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "net"] }
 tracing = "0.1"

@@ -223,9 +223,9 @@ The separately synchronized per-op forward capture at step 2 totals **69.52 ms**
 | `cargo test --workspace` | exit 0; 71 passed, 0 failed, 0 ignored |
 | `cmd /c scripts\cuda-env.bat cargo test --workspace --features cuda` | exit 0; 78 passed, 0 failed, 1 ignored |
 
-The ignored test is the explicitly invoked manual `swiglu_gpu_timing` performance measurement; all correctness tests ran. Local raw outputs: `target/08b-final-cpu-{fmt,clippy,build,test}.log` and `target/08b-final-cuda-test.log`. An existing device-resolution test that assumed CUDA was absent was corrected to check actual accelerator availability; no correctness test was disabled.
+The ignored test is the explicitly invoked manual `swiglu_gpu_timing` performance measurement; all correctness tests ran. The raw logs were kept locally and are not part of the repository. An existing device-resolution test that assumed CUDA was absent was corrected to check actual accelerator availability; no correctness test was disabled.
 
-Detailed per-step evidence and implementation notes: `plans/out/08b-progress.md`.
+The per-step progress log kept during development is not in the repository; the original brief for this work is archived in [`docs/history/08b-fused-kernels.md`](docs/history/08b-fused-kernels.md).
 
 ## Independent re-run and upstream comparison (2026-12-12)
 

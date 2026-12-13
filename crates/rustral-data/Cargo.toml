@@ -5,11 +5,16 @@ edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
+description = "JSONL indexing and pretrain/SFT/DPO datasets with safe label masking"
+readme = "README.md"
+homepage.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 candle-core = "0.11"
 rand = "0.9"
-rustral-tokenizer = { path = "../rustral-tokenizer" }
+rustral-tokenizer = { version = "0.1.0", path = "../rustral-tokenizer" }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 thiserror = "2"

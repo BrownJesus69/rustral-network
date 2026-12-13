@@ -8,6 +8,9 @@ edition = "2021"
 license = "Apache-2.0"
 rust-version = "1.80"
 repository = "https://github.com/BrownJesus69/rustral-network"
+homepage = "https://github.com/BrownJesus69/rustral-network"
+keywords = ["llm", "transformer", "candle", "minimind", "training"]
+categories = ["science", "command-line-utilities"]
 
 [workspace.dependencies]
 candle-core = "0.11"

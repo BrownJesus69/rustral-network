@@ -1,7 +1,7 @@
 # AGENTS.md - Rustral Network
 
 Rust port of jingyaogong/minimind (Apache-2.0), built to fix the upstream's open issues.
-Reference Python source lives OUTSIDE this repo at D:\Coding\_refs\minimind (read-only; never copy files from it, re-implement in Rust).
+Reference Python source lives OUTSIDE this repo, in a local checkout of upstream MiniMind (read-only; never copy files from it, re-implement in Rust).
 
 ## Layout
 Cargo workspace, edition 2021, Rust >= 1.80. Crates under `crates/`:
@@ -25,6 +25,6 @@ All four must pass before work is "done".
 - Never silently swallow errors (upstream bug class: bare `except:` hiding failures). Warn loudly or return Err.
 - Public items get doc comments. Keep modules small.
 - Numerical parity: golden fixtures in `fixtures/` come from the original PyTorch code; Rust must match within the tolerance stated in the plan.
-- Do not touch files outside your plan's Scope. Do not edit `plans/` or `AGENTS.md`.
+- Do not touch files outside your plan's Scope. Do not edit `docs/history/` (archived build plans) or `AGENTS.md`; scratch plans go in the git-ignored `plans/out/`.
 - Windows dev box (PowerShell/Git Bash). Paths must work cross-platform (use `std::path`).
 - Commits: no AI attribution lines.
