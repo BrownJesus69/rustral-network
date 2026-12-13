@@ -1,11 +1,14 @@
 [package]
 name = "rustral-cli"
-version.workspace = true
+version = "0.1.1"
 edition.workspace = true
 license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 description = "The rustral command line tool for training and serving small language models"
+readme = "README.md"
+# docs.rs cannot build a binary-only crate, so point the documentation link at the project README.
+documentation = "https://github.com/BrownJesus69/rustral-network#readme"
 homepage.workspace = true
 keywords.workspace = true
 categories.workspace = true
