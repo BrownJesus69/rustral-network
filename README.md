@@ -1,5 +1,9 @@
 # Rustral Network
 
+[![crates.io](https://img.shields.io/crates/v/rustral-cli.svg)](https://crates.io/crates/rustral-cli)
+[![CI](https://github.com/BrownJesus69/rustral-network/actions/workflows/ci.yml/badge.svg)](https://github.com/BrownJesus69/rustral-network/actions/workflows/ci.yml)
+[![License](https://img.shields.io/crates/l/rustral-cli.svg)](LICENSE)
+
 Rustral Network is a Rust toolkit for training and serving small language models, created and maintained by [BrownJesus69](https://github.com/BrownJesus69), inspired by [MiniMind](https://github.com/jingyaogong/minimind).
 
 Built on `candle-core` and `candle-nn`, it brings tokenization, dataset inspection, pretraining, SFT, LoRA, DPO, distillation, GRPO/CISPO, checkpoint conversion, interactive chat, and OpenAI-compatible serving into one `rustral` CLI. Training and serving run without Python.
@@ -48,6 +52,17 @@ Not verified / known limits:
 | `rustral-train` | Unified training loop (`pretrain`, `sft`, `lora`, `dpo`, `distill`, `grpo`/`cispo`), decoupled `AdamW`, NaN guards, and exact resume |
 | `rustral-serve` | Axum OpenAI-compatible HTTP server (`GET /health`, `GET /v1/models`, `POST /v1/chat/completions`) with FIFO worker queue and streaming `<tool_call>`/`<think>` parser |
 | `rustral-cli` | Single entry point binary `rustral` |
+
+## Install
+
+The six crates are published on crates.io. To install the `rustral` command line tool (CPU build, requires Rust >= 1.80):
+
+```bash
+cargo install rustral-cli
+rustral --version
+```
+
+The libraries are available individually as `rustral-model`, `rustral-tokenizer`, `rustral-data`, `rustral-train` and `rustral-serve`. GPU backends are optional cargo features; see below.
 
 ## Build & Diagnostics
 
