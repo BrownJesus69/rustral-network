@@ -1,6 +1,6 @@
 # rustral-model
 
-Causal language model crate for Rustral Network (Rust port of MiniMind on `candle-core` / `candle-nn`).
+Causal language model crate for Rustral Network, BrownJesus69's Rust LLM toolkit inspired by MiniMind, built on `candle-core` / `candle-nn`. MiniMind supplies the reference architecture and numerical fixtures; Rustral adds its own dispatch, caching and fused-operation implementations. See [design lineage and evidence](../../docs/PROVENANCE.md).
 
 ## Public API
 

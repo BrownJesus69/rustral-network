@@ -1,6 +1,6 @@
 # Contributing to Rustral Network
 
-Thank you for your interest in Rustral Network! We welcome contributions to this pure-Rust port of MiniMind.
+Rustral Network is a Rust toolkit for training and serving small language models, created by BrownJesus69 and inspired by MiniMind. Contributions should build on its focus on reliable training, clear errors, and reproducible measurements. See [design lineage and evidence](docs/PROVENANCE.md) for the project's context and implementation evidence.
 
 ## How to Build and Test
 
@@ -40,12 +40,13 @@ We maintain numerical parity with the original PyTorch MiniMind code. Golden fix
 
 Do not regenerate or edit fixtures in a PR without a detailed explanation.
 
-## Clean-Room Implementation
+## Implementation and Attribution
 
-This is a clean-room Rust port of [jingyaogong/minimind](https://github.com/jingyaogong/minimind).
+Rustral implements its runtime in Rust, using [jingyaogong/minimind](https://github.com/jingyaogong/minimind) as an architectural and numerical reference.
 - **Do not copy-paste** upstream Python source code.
 - All code must be re-implemented in Rust.
 - Third-party notices are maintained in `NOTICE`.
+- Keep reference compatibility claims distinct from Rustral changes, and link new claims to tests or measurements. Credit existing designs and assets explicitly.
 
 ## CUDA Contributions
 

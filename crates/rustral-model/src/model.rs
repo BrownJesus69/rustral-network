@@ -1,4 +1,4 @@
-//! Top-level MiniMind / Rustral causal language model.
+//! Top-level Rustral causal language model with MiniMind architecture compatibility.
 
 use std::collections::HashMap;
 
@@ -66,7 +66,7 @@ impl DecoderLayer {
     }
 }
 
-/// Rustral causal language model (Rust port of MiniMind).
+/// Rustral causal language model, inspired by MiniMind and compatible with its reference architecture.
 ///
 /// Weight names match the HuggingFace / safetensors layout of the reference model:
 /// - `model.embed_tokens.weight`

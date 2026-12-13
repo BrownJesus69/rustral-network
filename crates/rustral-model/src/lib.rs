@@ -1,7 +1,8 @@
 //! Rustral Network causal language model (`rustral-model`).
 //!
-//! Implements the MiniMind transformer architecture in Rust on top of `candle-core` and
-//! `candle-nn`, including RMSNorm, RoPE with YaRN scaling, grouped-query attention with QK norm
+//! Implements a transformer inspired by MiniMind, retaining reference architecture compatibility,
+//! on top of `candle-core` and `candle-nn`, including RMSNorm, RoPE with YaRN scaling,
+//! grouped-query attention with QK norm
 //! and KV caching, dense SwiGLU and sorted-dispatch Mixture-of-Experts MLPs, causal LM loss with
 //! `ignore_index = -100`, and KV-cached autoregressive generation.
 

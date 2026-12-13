@@ -1,14 +1,30 @@
 # Rustral Network
 
-A pure-Rust port of [MiniMind](https://github.com/jingyaogong/minimind) (Apache-2.0) built on `candle-core` and `candle-nn`, packaged as a single `rustral` CLI binary covering tokenization, dataset inspection, pretraining, SFT, LoRA, DPO, distillation, GRPO/CISPO, checkpoint conversion, interactive chat, and OpenAI-compatible serving.
+Rustral Network is a Rust toolkit for training and serving small language models, created and maintained by [BrownJesus69](https://github.com/BrownJesus69), inspired by [MiniMind](https://github.com/jingyaogong/minimind).
 
-See [`ISSUES.md`](ISSUES.md) for the upstream issues this port targets and an honest status for each (sorted-dispatch MoE, straight-through top-1 router gradients, full-sequence SFT label masking before truncation, incremental `<tool_call>` SSE parsing, explicit device/dtype logging, chunked post-training logprobs, and non-duplicating checkpoints are done; a tool-execution sandbox, `rustral data gen-arith` and pluggable block variants are not).
+Built on `candle-core` and `candle-nn`, it brings tokenization, dataset inspection, pretraining, SFT, LoRA, DPO, distillation, GRPO/CISPO, checkpoint conversion, interactive chat, and OpenAI-compatible serving into one `rustral` CLI. Training and serving run without Python.
+
+## Why I built Rustral
+
+MiniMind provided a practical reference for understanding small language models. I used its architecture and PyTorch outputs as a starting point, then built a Rust implementation around the problems I wanted to work on: reliable training, explicit errors, correct streaming, and measurable performance on my own hardware.
+
+My work here includes the six-crate workspace, a shared training loop with resumable optimizer state, safer SFT supervision, sorted MoE dispatch and top-1 router gradients, incremental streaming parsers, and differentiable fused CUDA kernels. The model design, configuration and tokenizer conventions retain MiniMind lineage; these engineering changes are documented and testable in this repository.
+
+| Rustral work | Evidence you can inspect |
+|---|---|
+| Sorted MoE dispatch and nonzero top-1 router gradients | [Implementation](crates/rustral-model/src/mlp.rs), [dispatch test](crates/rustral-model/src/mlp_tests.rs), [gradient tests](crates/rustral-model/src/model.rs) |
+| SFT masking before truncation, with empty-supervision rows dropped and counted | [Implementation](crates/rustral-data/src/sft.rs), [regression tests](crates/rustral-data/tests/datasets.rs) |
+| Exact training resume and recovery from nonfinite gradients | [Shared trainer](crates/rustral-train/src/trainer.rs), [resume and NaN-guard tests](crates/rustral-train/tests/train_loop.rs) |
+| Streaming tool calls kept out of ordinary response text | [Parser](crates/rustral-serve/src/tool_parser.rs), [tests across every two- and three-way byte split](crates/rustral-serve/tests/tool_parser_tests.rs) |
+| CPU inference optimizations, fused CUDA operations and activation checkpointing | [Benchmark report](BENCHMARKS.md), [fused operations](crates/rustral-model/src/fused/), [checkpoint gradient tests](crates/rustral-model/tests/activation_checkpoint.rs) |
+
+See [design lineage and evidence](docs/PROVENANCE.md) for what comes from MiniMind, what was implemented for Rustral, and the limits of these checks. [`ISSUES.md`](ISSUES.md) tracks the reference project's issues that informed this work, including partial and unimplemented items. These are changes in Rustral; they do not imply fixes were contributed upstream.
 
 ## Status (what is verified, what is not)
 
 Verified on Windows 11 (i9-14900HX): CPU `cargo test --workspace` has 71 passing tests; workspace build, `clippy -D warnings` and `fmt` pass without CUDA. CUDA fused forward/backward and checkpoint gradient tests also pass on the RTX 4080 Laptop.
 
-- **Numerical parity with the original PyTorch code**: golden fixtures (dense, MoE top-1, MoE top-2, YaRN) match logits to 1e-4, loss to 1e-5, KV-cache decoding and greedy generation exactly (`crates/rustral-model/tests/parity.rs`; fixtures are produced by `tools/gen_fixtures.py` from the original repo).
+- **Numerical parity with the reference PyTorch code**: golden fixtures (dense, MoE top-1, MoE top-2, YaRN) match full and KV-cache logits to 1e-4, loss to 1e-5, and greedy token IDs exactly ([parity tests](crates/rustral-model/tests/parity.rs); fixtures are produced by [the generator](tools/gen_fixtures.py) using MiniMind).
 - **Upstream checkpoint compatibility**: a full-size (63.9M-parameter, default config) checkpoint saved as a `.pth` by the original code converts with `rustral convert --from-pth` and the Rust forward pass matches PyTorch logits to ~5e-6 (see `tools/gen_pth_compat.py`, `crates/rustral-model/examples/logits.rs`). Not yet tried on the published pretrained MiniMind weights.
 - **Chat template + tokenizer**: byte-exact against `transformers` for plain, system, multi-turn, reasoning, tool-call and generation-prompt cases.
 - **Trainers**: overfit, exact resume, NaN-guard, LoRA identity/merge, DPO (ln 2 at init), distillation, GRPO/CISPO (toy task) tests.
@@ -19,7 +35,7 @@ Not verified / known limits:
 - **Versus the original (estimate, not measured)**: upstream reports ~1.21 h per epoch of `pretrain_t2t_mini` (1.2 GB) for the 64M model on one RTX 3090, which back-calculates to roughly 55-90k tok/s under assumed 3-4.5 bytes/token. Rustral's 32-34k tok/s on a laptop 4080 is therefore probably about 0.5-0.8x of upstream throughput after adjusting for hardware. No PyTorch GPU baseline was run on this machine, so treat this as an educated guess.
 - **CI is CPU-only** (Ubuntu and Windows runners run `fmt`, `clippy -D warnings` and `cargo test --workspace` without the `cuda` feature). All CUDA results above, including the fused-kernel and checkpoint gradient tests, were produced by hand on one machine and are not re-checked by CI.
 - MKL builds but could not run on the dev machine (missing Intel runtime DLL).
-- GRPO ships rule-based rewards only; neural reward models are not ported.
+- GRPO ships rule-based rewards only; neural reward models are not implemented.
 - No real-scale training run has been done, so there are no quality numbers (loss/perplexity vs the original) yet.
 
 ## Workspace Crates
@@ -213,6 +229,7 @@ rustral completions zsh > _rustral
 ## Verification
 
 ```bash
+cargo build --workspace
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
@@ -222,4 +239,4 @@ cargo test --workspace
 
 - Contributions: see [`CONTRIBUTING.md`](CONTRIBUTING.md) and [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md). Release history is in [`CHANGELOG.md`](CHANGELOG.md).
 - Security: `rustral serve` has no authentication and binds `127.0.0.1` by default. Read [`SECURITY.md`](SECURITY.md) before exposing it, and report vulnerabilities privately as described there.
-- License: Apache-2.0 ([`LICENSE`](LICENSE)). This project is a re-implementation of [MiniMind](https://github.com/jingyaogong/minimind) (Apache-2.0); see [`NOTICE`](NOTICE). Datasets used to train MiniMind may carry their own licenses.
+- License: Apache-2.0 ([`LICENSE`](LICENSE)). MiniMind is the architectural reference and source of the tokenizer fixtures; see [`NOTICE`](NOTICE) and [design lineage and evidence](docs/PROVENANCE.md). Datasets used to train MiniMind may carry their own licenses.
