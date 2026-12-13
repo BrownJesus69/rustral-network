@@ -9,7 +9,7 @@ license = "Apache-2.0"
 rust-version = "1.80"
 repository = "https://github.com/BrownJesus69/rustral-network"
 homepage = "https://github.com/BrownJesus69/rustral-network"
-keywords = ["llm", "transformer", "candle", "minimind", "training"]
+keywords = ["llm", "machine-learning", "candle", "transformer", "minimind"]
 categories = ["science", "command-line-utilities"]
 
 [workspace.dependencies]
