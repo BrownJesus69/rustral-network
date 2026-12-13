@@ -235,7 +235,10 @@ fn cli_version_doctor_completions_and_error_exit_codes() {
         .unwrap();
     assert!(ver.status.success());
     let ver_str = String::from_utf8_lossy(&ver.stdout);
-    assert!(ver_str.contains("0.1.0"), "missing version in: {ver_str}");
+    assert!(
+        ver_str.contains(env!("CARGO_PKG_VERSION")),
+        "missing version in: {ver_str}"
+    );
     assert!(
         ver_str.contains("cuda="),
         "missing cuda feature in: {ver_str}"
